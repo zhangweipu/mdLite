@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -7,14 +9,27 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Release 签名信息来自仓库外的 keystore.properties（已加入 .gitignore）。
+// 文件缺失时仍能正常 assembleRelease，只是产出未签名包——CI 用它校验 R8，
+// 本地/CI 需要可安装的正包时按 keystore.properties.example 补齐即可。
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties()
+if (keystorePropertiesFile.isFile) {
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+val releaseKeystoreReady = listOf(
+    "storeFile", "storePassword", "keyAlias", "keyPassword",
+).all { keystoreProperties.getProperty(it)?.isNotBlank() == true }
+
 android {
     namespace = "com.example.mviapp"
-    compileSdk = 34
+    // SDK 版本集中在 gradle/libs.versions.toml 的 [versions]，升级只改一处
+    compileSdk = libs.versions.compileSdk.get().toInt()
 
     defaultConfig {
         applicationId = "com.example.mviapp"
-        minSdk = 24
-        targetSdk = 34
+        minSdk = libs.versions.minSdk.get().toInt()
+        targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 2
         versionName = "V2.0"
 
@@ -24,13 +39,35 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKeystoreReady) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
-        release {
+        debug {
+            // 与 release 共用 applicationId，方便同机安装调试包
             isMinifyEnabled = false
+            // 真机回归时用 -PverifySuffix=true 生成独立包名，避免覆盖设备上已装的旧签名包
+            if (providers.gradleProperty("verifySuffix").orNull == "true") {
+                applicationIdSuffix = ".verify"
+            }
+        }
+        release {
+            // R8：代码压缩 + 资源收缩。规则见 app/proguard-rules.pro
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
+                "proguard-rules.pro",
             )
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
@@ -41,6 +78,17 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    // lintVital 会在 assembleRelease 里拉起额外依赖并让离线构建失败，
+    // 发布检查统一交给 CI 的 :app:lintDebug（见 .github/workflows/android.yml）。
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = true
+        // SDK 版本策略由 gradle/libs.versions.toml 统一控制，
+        // 版本提示类规则不参与 CI 判定，避免与升级节奏耦合。
+        disable += "OldTargetApi"
+        disable += "ExpiredTargetSdkVersion"
     }
 
     buildFeatures {

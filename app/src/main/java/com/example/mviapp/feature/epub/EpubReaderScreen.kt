@@ -6,11 +6,14 @@ import android.net.Uri
 import android.os.Build
 import android.view.View
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,14 +52,17 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -67,8 +74,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mviapp.core.epub.EpubBook
 import com.example.mviapp.core.epub.EpubChapterPage
 import com.example.mviapp.core.epub.EpubHtmlFormatter
+import com.example.mviapp.core.epub.EpubLink
+import com.example.mviapp.core.epub.EpubLinkResolver
+import com.example.mviapp.core.link.ReaderLink
+import com.example.mviapp.core.link.ReaderLinkRouter
+import com.example.mviapp.core.md.MarkdownLink
 import com.example.mviapp.core.ui.AppTopBar
 import com.example.mviapp.core.ui.EpubWebView
+import com.example.mviapp.core.ui.disableFileUrlCrossOriginAccess
 import com.example.mviapp.core.ui.display.DisplaySettingsSheet
 import com.example.mviapp.core.ui.display.ReaderDisplayCss
 import com.example.mviapp.core.ui.rememberAppBarScrollController
@@ -85,6 +98,7 @@ import kotlinx.coroutines.flow.collectLatest
  * - 单 WebView 复用，翻章只换 HTML，且用 data class 作 tag 避免重复 loadData
  * - 去掉强制硬件层（与浏览器页同样的滚动掉帧元凶）
  * - 允许 file:// 访问 + 指向解压缓存的 baseUrl，书内图片/CSS 才能显示
+ * - 书内 `<a>` 由 [EpubLinkResolver] 映射回章节索引，外链交给统一分发器
  * - 错误页展示具体原因并提供重试
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,10 +107,15 @@ fun EpubReaderScreen(
     filePath: String,
     fileTitle: String,
     onOpenDrawer: () -> Unit,
+    onOpenLink: (MarkdownLink) -> Unit = {},
     viewModel: EpubReaderViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val topBarController = rememberAppBarScrollController()
+    // 书内链接需要按 ZIP 路径匹配章节；只在书籍变化时重算，避免每次滚动都重组
+    val chapterPaths = remember(state.book) {
+        state.book?.chapters?.map { it.path } ?: emptyList()
+    }
     // 点击底部页码直接打开显示设置，阅读时无需先展开抽屉
     var showDisplaySheet by remember { mutableStateOf(false) }
 
@@ -120,21 +139,24 @@ fun EpubReaderScreen(
     DisposableEffect(viewModel) {
         onDispose {
             lastPosition.value?.let { (chapter, y) ->
-                viewModel.dispatch(EpubReaderIntent.SavePosition(chapter, y))
+                viewModel.savePositionNow(chapter, y)
             }
         }
     }
 
     // 墨水屏高对比样式由渲染层替换占位符注入，章节 HTML 缓存不因开关/字号变化而失效
     val eInkMode = LocalEInkMode.current
+    val darkTheme = isSystemInDarkTheme()
     val textScale = LocalReaderTextScale.current
     val monochrome = LocalEInkMonochrome.current
-    val readerCss = remember(eInkMode, textScale, monochrome) {
-        READER_THEME_CSS + if (eInkMode) {
-            ReaderDisplayCss.highContrast(textScale, monochrome)
-        } else {
-            ""
-        }
+    val readerCss = remember(eInkMode, darkTheme, textScale, monochrome) {
+        // 墨水屏强制纯白底黑字；普通模式跟随系统深浅色，避免深色主题下白底刺眼
+        ReaderDisplayCss.baseTheme(dark = darkTheme && !eInkMode) +
+            when {
+                eInkMode -> ReaderDisplayCss.highContrast(textScale, monochrome)
+                darkTheme -> ReaderDisplayCss.dark()
+                else -> ""
+            }
     }
 
     LaunchedEffect(filePath) {
@@ -160,7 +182,9 @@ fun EpubReaderScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    // 全局 edge-to-edge：翻章按钮不能压在手势导航栏下面
+                    .navigationBarsPadding(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -258,11 +282,18 @@ fun EpubReaderScreen(
                             viewModel.onScroll(chapter, y)
                         },
                         readerCss = readerCss,
+                        darkTheme = darkTheme && !eInkMode,
                         restoreScrollY = state.restoreScrollY,
                         restoreRequestId = state.restoreRequestId,
                         onRestoreConsumed = {
                             viewModel.dispatch(EpubReaderIntent.RestoreHandled)
                         },
+                        chapterPaths = chapterPaths,
+                        // 书内跨章链接复用目录跳转，阅读进度与章节状态由 ViewModel 统一维护
+                        onChapterLink = { index ->
+                            viewModel.dispatch(EpubReaderIntent.JumpToChapter(index))
+                        },
+                        onOpenLink = onOpenLink,
                     )
                     if (state.chapterError != null) {
                         Surface(
@@ -318,19 +349,6 @@ fun EpubReaderScreen(
     }
 }
 
-/**
- * EPUB 正文 WebView。
- *
- * - `allowFileAccess = true` + [EpubChapterPage.baseUrl] 是图片/CSS 能显示的关键：
- *   旧实现把 baseUrl 指向 android_asset 且禁用文件访问，书内相对资源全部 404。
- * - `LAYER_TYPE_NONE`：EPUB 是静态内容，强制硬件层反而让每帧多一次离屏合成。
- * - 禁用缩放与 force dark：缩放会带来横向平移；系统深色反色会把书中图片变灰。
- *   阅读区统一纸白底色，让图片保持原色、书内自带的深色文字仍可读。
- */
-private const val READER_THEME_CSS =
-    "html,body{background-color:#FFFFFF !important;color:#202124 !important;}" +
-        "a{color:#1A73E8 !important;}"
-
 /** 墨水屏不用无限循环的进度动画：刷新慢，会一直留残影 */
 @Composable
 private fun ReaderLoading(modifier: Modifier = Modifier) {
@@ -357,10 +375,31 @@ private fun EpubWebView(
     isLoading: Boolean,
     onWebViewScroll: (Int) -> Unit,
     readerCss: String,
+    darkTheme: Boolean,
     restoreScrollY: Int,
     restoreRequestId: Int,
     onRestoreConsumed: () -> Unit,
+    chapterPaths: List<String>,
+    onChapterLink: (Int) -> Unit,
+    onOpenLink: (MarkdownLink) -> Unit,
 ) {
+    // WebViewClient 只在 factory 里创建一次，链接回调必须读到最新的分发器与章节信息
+    val appContext = LocalContext.current.applicationContext
+    val currentChapterPaths by rememberUpdatedState(chapterPaths)
+    val currentOnChapterLink by rememberUpdatedState(onChapterLink)
+    val currentOnOpenLink by rememberUpdatedState(onOpenLink)
+    val linkContext = remember { EpubLinkContext() }
+    val linkHandler = remember {
+        EpubLinkHandler(
+            linkContext = linkContext,
+            onChapterLink = { currentOnChapterLink(it) },
+            onOpenLink = { currentOnOpenLink(it) },
+            onUnsupported = { message ->
+                Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
     // 墨水屏设备的 WebView 沙箱渲染进程偶发被系统判为「坏进程」：
     // loadData 静默失败、onPageFinished 不回调，界面只剩一片空白且没有任何提示。
     // 这里同时监听渲染进程崩溃和「加载迟迟不完成」，给用户一个可操作的恢复入口。
@@ -370,9 +409,18 @@ private fun EpubWebView(
 
     // 打开书时由 ViewModel 指定的恢复位置（书内滚动 Y）
     val pendingRestore = remember { mutableStateOf(0) }
+    // 已处理过的恢复请求 id：旋转后 LaunchedEffect 会重新执行，
+    // 不能让它用「打开书时的磁盘位置」覆盖用户已经读到的地方
+    var handledRestoreId by rememberSaveable { mutableIntStateOf(-1) }
     LaunchedEffect(restoreRequestId) {
+        if (handledRestoreId == restoreRequestId) return@LaunchedEffect
+        handledRestoreId = restoreRequestId
         if (restoreRequestId > 0) pendingRestore.value = restoreScrollY
     }
+    // 配置变更重建时恢复「当前」滚动位置。首次进入为 -1；
+    // 发生过滚动后 >= 0，重建后的首次 pageReady 用它定位。
+    var savedScrollY by rememberSaveable { mutableIntStateOf(-1) }
+    val rotationRestorePending = remember { mutableStateOf(savedScrollY >= 0) }
 
     val reload: () -> Unit = {
         renderFailed.value = false
@@ -382,15 +430,27 @@ private fun EpubWebView(
     val onPageReady: (WebView) -> Unit = { view ->
         pageReady.value = true
         renderFailed.value = false
-        // 打开书时的持久化位置；同章重灌的位置由 update 直接负责，避免时序竞争
-        val target = pendingRestore.value
-        if (target > 0) {
-            pendingRestore.value = 0
-            onRestoreConsumed()
-            restoreWebViewScroll(view, target, attempt = 0)
+        // 打开书时的持久化位置优先；其次是配置变更重建时的当前位置。
+        // 同章重灌的位置由 update 直接负责，避免时序竞争。
+        val target = when {
+            pendingRestore.value > 0 -> pendingRestore.value.also {
+                pendingRestore.value = 0
+                onRestoreConsumed()
+            }
+            rotationRestorePending.value -> savedScrollY.coerceAtLeast(0).also {
+                rotationRestorePending.value = false
+            }
+            else -> 0
         }
+        if (target > 0) restoreWebViewScroll(view, target, attempt = 0)
     }
     val onRendererGone: () -> Unit = { renderFailed.value = true }
+
+    // 滚动时记住当前 Y，供 WebView 因配置变更重建后恢复
+    val onScroll: (Int) -> Unit = { y ->
+        savedScrollY = y
+        onWebViewScroll(y)
+    }
 
     // 看门狗：正常章节毫秒级就能 onPageFinished，超时仍未完成说明渲染没跑起来
     LaunchedEffect(generation, page, readerCss) {
@@ -406,15 +466,17 @@ private fun EpubWebView(
                 factory = { context ->
                     EpubWebView(context).apply {
                         // 原生 WebView 不参与 Compose 嵌套滚动，手动同步滚动位置
-                        onScrollYChanged = onWebViewScroll
+                        onScrollYChanged = onScroll
                         settings.apply {
                             javaScriptEnabled = false
                             domStorageEnabled = false
-                            // 书内图片/样式表位于应用缓存目录，需允许 file:// 读取
+                            // 书内图片/样式表位于应用缓存目录，必须允许 file:// 读取；
+                            // 但只放行子资源，不允许 file:// 页面跨域读取其它本地文件
+                            // （JS 已关闭，这两个开关在旧系统上默认可能是 true，必须显式关掉）
                             allowFileAccess = true
                             allowContentAccess = false
-                            // JS 已关闭，这里只放开 file:// 子资源（图片/CSS）的读取
-                            allowFileAccessFromFileURLs = true
+                            disableFileUrlCrossOriginAccess()
+                            javaScriptCanOpenWindowsAutomatically = false
                             // 缩放会让页面宽于屏幕，从而产生横向平移，阅读页不需要
                             setSupportZoom(false)
                             builtInZoomControls = false
@@ -428,20 +490,29 @@ private fun EpubWebView(
                                 forceDark = WebSettings.FORCE_DARK_OFF
                             }
                         }
-                        setBackgroundColor(Color.WHITE)
+                        // 注入 CSS 之前 WebView 自身也是白底，深色模式会在加载间隙闪白
+                        setBackgroundColor(
+                            if (darkTheme) Color.rgb(0x12, 0x13, 0x16) else Color.WHITE,
+                        )
                         setLayerType(View.LAYER_TYPE_NONE, null)
                         overScrollMode = View.OVER_SCROLL_NEVER
                         isVerticalScrollBarEnabled = false
                         isHorizontalScrollBarEnabled = false
                         webViewClient = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            EpubWebViewClient(onRendererGone, onPageReady)
+                            EpubWebViewClient(onRendererGone, onPageReady, linkHandler)
                         } else {
-                            LegacyWebViewClient(onPageReady)
+                            LegacyWebViewClient(onPageReady, linkHandler)
                         }
                     }
                 },
                 update = { view ->
-                    view.onScrollYChanged = onWebViewScroll
+                    view.onScrollYChanged = onScroll
+                    // 章节会不断切换，链接拦截需要最新的章节路径与书内目录
+                    linkContext.baseUrl = page?.baseUrl
+                    linkContext.chapterPaths = currentChapterPaths
+                    linkContext.chapterPath = currentChapterPaths
+                        .getOrNull(page?.chapterIndex ?: -1)
+                        .orEmpty()
                     // 结构比较：只有章节或显示配置真的变化时才重新 loadData
                     val config = RenderConfig(page, readerCss)
                     if (view.tag != config) {
@@ -552,6 +623,107 @@ private fun restoreWebViewScroll(view: WebView, target: Int, attempt: Int) {
 }
 
 /**
+ * WebViewClient 只在 factory 里创建一次，但章节与 baseUrl 会不断切换，
+ * 因此把可变的链接上下文单独抽出来，由 AndroidView 的 update 阶段刷新。
+ */
+private class EpubLinkContext(
+    var baseUrl: String? = null,
+    var chapterPath: String = "",
+    var chapterPaths: List<String> = emptyList(),
+)
+
+/**
+ * 书内 `<a>` 的统一拦截。
+ *
+ * 旧实现放任 WebView 加载 `file://.../c2.xhtml`：会显示没有主题样式与图片的裸
+ * XHTML，章节状态和阅读进度也全部脱节。现在书内链接走 [EpubLinkResolver] 映射回
+ * 章节索引，外链走与 Markdown/HTML 阅读页相同的分发器，危险协议统一拒绝。
+ *
+ * @return true 表示已消费，阻止 WebView 自行导航；false 表示交给 WebView 原生处理
+ */
+private class EpubLinkHandler(
+    private val linkContext: EpubLinkContext,
+    private val onChapterLink: (Int) -> Unit,
+    private val onOpenLink: (MarkdownLink) -> Unit,
+    private val onUnsupported: (String) -> Unit,
+) {
+    // 部分厂商 WebView 会同时回调新旧两个 shouldOverrideUrlLoading 重载。
+    // 必须缓存首次结果：同页锚点返回 false，若第二次误返回 true 会把跳转吃掉。
+    private var lastUrl: String = ""
+    private var lastAt: Long = 0L
+    private var lastResult: Boolean = true
+
+    fun handle(rawUrl: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (rawUrl == lastUrl && now - lastAt < DEDUPE_WINDOW_MS) return lastResult
+        val result = compute(rawUrl)
+        lastUrl = rawUrl
+        lastAt = now
+        lastResult = result
+        return result
+    }
+
+    private fun compute(rawUrl: String): Boolean {
+        val href = ReaderLinkRouter.bookRelativeHref(
+            rawUrl,
+            linkContext.baseUrl,
+            linkContext.chapterPath,
+        )
+        if (href == null) {
+            // 书外链接：网页走内部浏览器，mailto 走系统，危险协议给提示
+            return when (val link = ReaderLinkRouter.resolveClick(rawUrl, "")) {
+                is ReaderLink.Open -> {
+                    onOpenLink(link.target)
+                    true
+                }
+                is ReaderLink.Fragment -> false
+            }
+        }
+
+        val target = EpubLinkResolver.resolve(
+            href,
+            linkContext.chapterPath,
+            linkContext.chapterPaths,
+        )
+        return when (target) {
+            // baseUrl 是真实 file:// 目录，同文档 fragment 由 WebView 原生滚动，
+            // 不重载页面，也不需要 JS（EPUB 页 JS 是关闭的）。
+            is EpubLink.Fragment -> false
+            is EpubLink.Chapter -> {
+                onChapterLink(target.index)
+                true
+            }
+            is EpubLink.Outside -> {
+                onOpenLink(target.link)
+                true
+            }
+            is EpubLink.Missing -> {
+                onUnsupported(target.reason)
+                true
+            }
+        }
+    }
+
+    private companion object {
+        const val DEDUPE_WINDOW_MS = 300L
+    }
+}
+
+/** 两个 WebViewClient 版本共用同一套链接拦截 */
+private abstract class LinkAwareWebViewClient(
+    private val linkHandler: EpubLinkHandler,
+) : WebViewClient() {
+    override fun shouldOverrideUrlLoading(
+        view: WebView,
+        request: WebResourceRequest,
+    ): Boolean = linkHandler.handle(request.url?.toString().orEmpty())
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+        linkHandler.handle(url)
+}
+
+/**
  * 渲染进程失效时返回 true，表示由页面自行销毁重建 WebView；
  * 返回 false 会让系统直接结束应用进程，用户只会看到应用闪退。
  */
@@ -559,7 +731,8 @@ private fun restoreWebViewScroll(view: WebView, target: Int, attempt: Int) {
 private class EpubWebViewClient(
     private val onRendererGone: () -> Unit,
     private val onPageReady: (WebView) -> Unit,
-) : WebViewClient() {
+    linkHandler: EpubLinkHandler,
+) : LinkAwareWebViewClient(linkHandler) {
     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
         onRendererGone()
         return true
@@ -574,7 +747,8 @@ private class EpubWebViewClient(
 /** API 26 以下没有 onRenderProcessGone，只保留加载完成回调 */
 private class LegacyWebViewClient(
     private val onPageReady: (WebView) -> Unit,
-) : WebViewClient() {
+    linkHandler: EpubLinkHandler,
+) : LinkAwareWebViewClient(linkHandler) {
     override fun onPageFinished(view: WebView, url: String) {
         super.onPageFinished(view, url)
         onPageReady(view)

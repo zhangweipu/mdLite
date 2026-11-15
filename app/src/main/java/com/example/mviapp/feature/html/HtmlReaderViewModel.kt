@@ -8,7 +8,9 @@ import com.example.mviapp.core.md.MdRepository
 import com.example.mviapp.core.mvi.MviViewModel
 import com.example.mviapp.core.navigation.Screen
 import com.example.mviapp.core.reader.ReadingPositionRepository
+import com.example.mviapp.di.ApplicationScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
 import javax.inject.Inject
@@ -25,9 +27,13 @@ class HtmlReaderViewModel @Inject constructor(
     private val repository: MdRepository,
     private val historyRepository: ReadingHistoryRepository,
     private val positionRepository: ReadingPositionRepository,
+    @ApplicationScope private val appScope: CoroutineScope,
 ) : MviViewModel<HtmlReaderIntent, HtmlReaderState, HtmlReaderEffect>(
     initialState = HtmlReaderState.Loading
 ) {
+
+    /** UI 上报的最后一次有效滚动值，供 onCleared 兜底写盘 */
+    private var latestScrollY: Int? = null
 
     private val filePath: String =
         savedStateHandle.get<String>(Screen.Reader.ARG_FILE_PATH).orEmpty()
@@ -97,7 +103,26 @@ class HtmlReaderViewModel @Inject constructor(
 
     private suspend fun savePosition(scrollY: Int) {
         if (filePath.isBlank()) return
+        latestScrollY = scrollY
         runCatching { positionRepository.save(filePath, scrollY, 0) }
+    }
+
+    /** UI 离开页面时直接写盘：此刻 viewModelScope 已在取消中，不能走 Intent 队列 */
+    fun savePositionNow(scrollY: Int) {
+        if (filePath.isBlank()) return
+        latestScrollY = scrollY
+        appScope.launch {
+            runCatching { positionRepository.save(filePath, scrollY, 0) }
+        }
+    }
+
+    override fun onCleared() {
+        latestScrollY?.let { y ->
+            appScope.launch {
+                runCatching { positionRepository.save(filePath, y, 0) }
+            }
+        }
+        super.onCleared()
     }
 
     private fun fallbackTitle(): String =

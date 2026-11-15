@@ -7,6 +7,8 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.CookieManager
 import android.webkit.WebSettings
+import com.example.mviapp.core.storage.JsonListStore
+import com.example.mviapp.core.storage.SharedPrefsStringStore
 import com.example.mviapp.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -17,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okio.Buffer
@@ -25,6 +26,7 @@ import okio.buffer
 import okio.sink
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -94,18 +96,28 @@ class OkHttpDownloadRepository @Inject constructor(
     @ApplicationScope private val appScope: CoroutineScope,
 ) : DownloadRepository {
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val store = JsonListStore(
+        store = SharedPrefsStringStore(prefs),
+        key = KEY_DOWNLOADS,
+        serializer = ListSerializer(DownloadItem.serializer()),
+    )
 
     private val _downloads = MutableStateFlow<List<DownloadItem>>(emptyList())
     override val downloads: StateFlow<List<DownloadItem>> = _downloads.asStateFlow()
 
+    /** 每个任务上次落盘的进度，用于把高频进度更新节流到每 [PERSIST_STEP] 个百分点 */
+    private val lastPersistedProgress = ConcurrentHashMap<String, Int>()
+
     init {
-        _downloads.value = readAll().sortedByDescending { it.createdAt }
+        // 构造时同步读盘会阻塞主线程，改为应用级作用域异步加载
+        appScope.launch(Dispatchers.IO) {
+            _downloads.value = store.read().sortedByDescending { it.createdAt }
+        }
     }
 
     override suspend fun getAll(): List<DownloadItem> = withContext(Dispatchers.IO) {
-        readAll().sortedByDescending { it.createdAt }
+        store.read().sortedByDescending { it.createdAt }.also { _downloads.value = it }
     }
 
     override suspend fun startDownload(
@@ -248,7 +260,26 @@ class OkHttpDownloadRepository @Inject constructor(
     }
 
     override suspend fun updateProgress(id: String, progress: Int, downloadedSize: Long, totalSize: Long) {
-        updateItem(id) { it.copy(progress = progress, downloadedSize = downloadedSize, totalSize = totalSize) }
+        val last = lastPersistedProgress[id] ?: -PERSIST_STEP
+        val persist = progress <= 0 || progress >= 100 || progress - last >= PERSIST_STEP
+        if (persist) lastPersistedProgress[id] = progress
+        withContext(Dispatchers.IO) {
+            // persist=false 时只更新内存缓存，避免每 1% 都序列化整表并写盘
+            val next = store.mutate(persist = persist) { current ->
+                current.map { item ->
+                    if (item.id == id) {
+                        item.copy(
+                            progress = progress,
+                            downloadedSize = downloadedSize,
+                            totalSize = totalSize,
+                        )
+                    } else {
+                        item
+                    }
+                }
+            }
+            _downloads.value = next.sortedByDescending { it.createdAt }
+        }
     }
 
     override suspend fun markCompleted(id: String, localPath: String) {
@@ -268,47 +299,43 @@ class OkHttpDownloadRepository @Inject constructor(
     }
 
     override suspend fun remove(id: String) {
-        val updated = _downloads.value.filterNot { it.id == id }
-        _downloads.value = updated
-        withContext(Dispatchers.IO) { saveAll(updated) }
+        withContext(Dispatchers.IO) {
+            val next = store.mutate { current -> current.filterNot { it.id == id } }
+            _downloads.value = next.sortedByDescending { it.createdAt }
+        }
+        lastPersistedProgress.remove(id)
     }
 
     override suspend fun clear() {
+        withContext(Dispatchers.IO) { store.clear() }
         _downloads.value = emptyList()
-        withContext(Dispatchers.IO) { saveAll(emptyList()) }
+        lastPersistedProgress.clear()
     }
 
     // ==================== 私有方法 ====================
 
     private suspend fun addItem(item: DownloadItem) {
-        val updated = listOf(item) + _downloads.value
-        _downloads.value = updated
-        withContext(Dispatchers.IO) { saveAll(updated) }
+        withContext(Dispatchers.IO) {
+            val next = store.mutate { current -> listOf(item) + current }
+            _downloads.value = next.sortedByDescending { it.createdAt }
+        }
     }
 
     private suspend fun updateItem(id: String, transform: (DownloadItem) -> DownloadItem) {
-        val updated = _downloads.value.map { if (it.id == id) transform(it) else it }
-        _downloads.value = updated
-        withContext(Dispatchers.IO) { saveAll(updated) }
-    }
-
-    private fun readAll(): List<DownloadItem> {
-        val raw = prefs.getString(KEY_DOWNLOADS, null) ?: return emptyList()
-        return runCatching {
-            json.decodeFromString(ListSerializer(DownloadItem.serializer()), raw)
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveAll(items: List<DownloadItem>) {
-        prefs.edit()
-            .putString(KEY_DOWNLOADS, json.encodeToString(ListSerializer(DownloadItem.serializer()), items))
-            .apply()
+        withContext(Dispatchers.IO) {
+            val next = store.mutate { current ->
+                current.map { if (it.id == id) transform(it) else it }
+            }
+            _downloads.value = next.sortedByDescending { it.createdAt }
+        }
     }
 
     private companion object {
         const val PREFS_NAME = "download_manager"
         const val KEY_DOWNLOADS = "downloads"
         const val BUFFER_SIZE = 8192L
+        /** 进度写盘步长：每 5% 或任务状态变化时才落盘 */
+        const val PERSIST_STEP = 5
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/120.0.0.0 Mobile Safari/537.36"

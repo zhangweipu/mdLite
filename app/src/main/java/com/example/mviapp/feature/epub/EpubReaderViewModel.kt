@@ -221,6 +221,17 @@ class EpubReaderViewModel @Inject constructor(
         }
     }
 
+    /** UI 离开页面时直接写盘：此刻 viewModelScope 已在取消中，不能走 Intent 队列 */
+    fun savePositionNow(chapterIndex: Int, scrollY: Int) {
+        val uri = fileUri ?: return
+        val y = scrollY.coerceAtLeast(0)
+        latestChapter = chapterIndex
+        latestScrollY = y
+        appScope.launch {
+            runCatching { positionRepository.save(uri.toString(), chapterIndex, y) }
+        }
+    }
+
     private fun toggleToc() {
         updateState { it.copy(showToc = !it.showToc) }
     }

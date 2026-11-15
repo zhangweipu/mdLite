@@ -7,6 +7,7 @@ package com.example.mviapp.core.md
  * - 标题（# ~ ######）
  * - 段落
  * - 行内格式：**粗体**、*斜体*、`行内代码`、[链接](url)
+ * - 裸链接（https://... 或 www. 开头）也会解析成可点击的 [MdInline.Link]
  * - 围栏代码块（```lang ... ```）
  * - 引用（>）
  * - 无序列表（- / * / +）与有序列表（1. 2. ...）
@@ -47,7 +48,8 @@ object MarkdownParser {
 
     fun parse(markdown: String): List<MdBlock> {
         val blocks = mutableListOf<MdBlock>()
-        val lines = markdown.split("\n")
+        // lines() 同时兼容 \n、\r\n 与 \r，避免 CRLF 文档的标题退化成段落
+        val lines = markdown.lines()
         var index = 0
 
         while (index < lines.size) {
@@ -84,8 +86,10 @@ object MarkdownParser {
                         header = header.map { parseInlines(it) },
                         alignments = alignments,
                         rows = rows.map { row ->
-                            val padded = (row + List(header.size - row.size) { "" }).take(header.size)
-                            padded.map { parseInlines(it) }
+                            // 缺列补空、多列丢弃：列数恒等于表头，且不会因 List(负数) 抛异常
+                            List(header.size) { column ->
+                                parseInlines(row.getOrElse(column) { "" })
+                            }
                         },
                     )
                 }
@@ -107,11 +111,8 @@ object MarkdownParser {
                 isUnorderedItem(line) -> {
                     val items = mutableListOf<String>()
                     while (index < lines.size && isUnorderedItem(lines[index])) {
-                        val content = lines[index].trim()
-                            .substringAfter("-")
-                            .substringAfter("*")
-                            .substringAfter("+")
-                            .trim()
+                        // 只去掉开头的列表标记，避免内容里的 - / * / + 被链式 substringAfter 截断
+                        val content = lines[index].trim().drop(1).trim()
                         items += content
                         index++
                     }
@@ -150,16 +151,55 @@ object MarkdownParser {
         while (remaining.isNotEmpty()) {
             val match = INLINE_TOKEN.find(remaining)
             if (match == null) {
-                result += MdInline.Plain(remaining)
+                result += splitBareLinks(remaining)
                 break
             }
             if (match.range.first > 0) {
-                result += MdInline.Plain(remaining.substring(0, match.range.first))
+                result += splitBareLinks(remaining.substring(0, match.range.first))
             }
             result += toInline(match.value)
             remaining = remaining.substring(match.range.last + 1)
         }
         return result
+    }
+
+    /**
+     * 把普通文本里的裸 URL 切成可点击的链接。
+     *
+     * 尾部标点（句号、逗号、右括号等）不属于 URL，截掉后仍由 Plain 原样保留。
+     * 前置字符是字母/数字时不视为裸链接，避免把 `abchttps://...` 误切成两段。
+     */
+    private fun splitBareLinks(text: String): List<MdInline> {
+        if (text.isEmpty()) return emptyList()
+        val result = mutableListOf<MdInline>()
+        var cursor = 0
+        BARE_URL.findAll(text).forEach { match ->
+            if (match.range.first > 0 && text[match.range.first - 1].isLetterOrDigit()) {
+                return@forEach
+            }
+            val url = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}')
+            if (url.isEmpty()) return@forEach
+            if (match.range.first > cursor) {
+                result += MdInline.Plain(text.substring(cursor, match.range.first))
+            }
+            result += MdInline.Link(url, url)
+            cursor = match.range.first + url.length
+        }
+        if (cursor < text.length) result += MdInline.Plain(text.substring(cursor))
+        return result
+    }
+
+    /**
+     * 查找锚点对应的标题块索引（用于 `#章节名` 页内跳转）。
+     * 匹配按 [MarkdownLinkResolver.slugify] 归一化后的标题文本，找不到返回 -1。
+     */
+    fun anchorBlockIndex(blocks: List<MdBlock>, anchor: String): Int {
+        val target = MarkdownLinkResolver.slugify(anchor)
+        if (target.isEmpty()) return -1
+        return blocks.indexOfFirst { block ->
+            block is MdBlock.Heading &&
+                MarkdownLinkResolver.slugify(inlinesText(block.content)) == target
+        }
     }
 
     /**
@@ -217,7 +257,7 @@ object MarkdownParser {
             if (match != null) {
                 MdInline.Link(
                     text = match.groupValues[1],
-                    url = match.groupValues[2],
+                    url = MarkdownLinkResolver.cleanUrl(match.groupValues[2]),
                 )
             } else {
                 MdInline.Plain(token)
@@ -237,7 +277,7 @@ object MarkdownParser {
         line.trimStart().startsWith(">")
 
     private fun isTableRow(line: String): Boolean =
-        line.trim().contains('|')
+        line.trim().contains('|') && !isFenceStart(line)
 
     private fun isTableSeparator(line: String): Boolean =
         TABLE_SEPARATOR.matches(line.trim()) && line.contains('-')
@@ -303,6 +343,7 @@ object MarkdownParser {
 
     private val INLINE_TOKEN = Regex("""(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+]\([^)\n]+\))""")
     private val LINK_PATTERN = Regex("""^\[([^\]]+)]\(([^)]+)\)$""")
+    private val BARE_URL = Regex("""(?:https?://|www\.)[^\s<>"')\]]+""")
     private val ORDERED_MARKER = Regex("""^\d+\.\s+""")
     private val HORIZONTAL_RULE = Regex("""(-{3,}|\*{3,}|_{3,})""")
     private val HEADING = Regex("""#{1,6}\s+.*""")

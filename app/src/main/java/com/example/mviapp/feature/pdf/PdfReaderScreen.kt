@@ -12,12 +12,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import com.example.mviapp.core.ui.AppLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +60,10 @@ fun PdfReaderScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val topBarController = rememberAppBarScrollController()
-    val listState = rememberLazyListState()
+    // 旋转 / 多窗口时保留当前页码；恢复磁盘位置只在首次进入页面时做一次
+    val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    // 按文档区分：换成另一份 PDF 时要重新消费一次持久化页码
+    val restoreApplied = rememberSaveable(filePath) { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier.nestedScroll(topBarController.nestedScrollConnection),
@@ -101,24 +105,26 @@ fun PdfReaderScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator()
+                    AppLoadingIndicator()
                 }
 
                 is PdfReaderState.Success -> {
-                    // 恢复上次阅读页码
-                    LaunchedEffect(s.pageCount) {
+                    // 恢复上次阅读页码；旋转后不再重复执行，避免覆盖已保存的当前页
+                    LaunchedEffect(s.pageCount, s.restorePage) {
+                        if (restoreApplied.value || s.pageCount <= 0) return@LaunchedEffect
+                        restoreApplied.value = true
                         if (s.restorePage > 0) {
                             listState.scrollToItem(
-                                index = s.restorePage.coerceAtMost((s.pageCount - 1).coerceAtLeast(0)),
+                                index = s.restorePage.coerceAtMost(
+                                    (s.pageCount - 1).coerceAtLeast(0),
+                                ),
                             )
                         }
                     }
-                    // 页面离开时保存页码
+                    // 页面离开时直接写盘，避免 Intent 队列随 ViewModel 一起被取消
                     DisposableEffect(viewModel, listState) {
                         onDispose {
-                            viewModel.dispatch(
-                                PdfReaderIntent.SavePosition(listState.firstVisibleItemIndex),
-                            )
+                            viewModel.savePositionNow(listState.firstVisibleItemIndex)
                         }
                     }
 
@@ -187,7 +193,7 @@ private fun PdfPageItem(
                         .height(400.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator()
+                    AppLoadingIndicator()
                 }
             }
         }

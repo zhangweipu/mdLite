@@ -42,7 +42,8 @@ class DisplaySettingsViewModel @Inject constructor(
 ) : ViewModel() {
     val state = settings.state
 
-    fun setEnabled(enabled: Boolean) = settings.setEnabled(enabled)
+    // 用三态选择而不是布尔开关：拨过一次之后仍可回到「自动（跟随设备识别）」
+    fun setPreference(preference: EInkPreference) = settings.setPreference(preference)
 
     fun setTextScale(scale: ReaderTextScale) = settings.setTextScale(scale)
 
@@ -86,7 +87,7 @@ fun DisplaySettingsSheet(
     ) {
         DisplaySettingsContent(
             display = display,
-            onEInkToggle = viewModel::setEnabled,
+            onEInkPreferenceChange = viewModel::setPreference,
             onTextScaleChange = viewModel::setTextScale,
             onMonochromeChange = viewModel::setMonochrome,
         )
@@ -103,7 +104,7 @@ fun DisplaySettingsSheet(
 @Composable
 fun DisplaySettingsContent(
     display: DisplayState,
-    onEInkToggle: (Boolean) -> Unit,
+    onEInkPreferenceChange: (EInkPreference) -> Unit,
     onTextScaleChange: (ReaderTextScale) -> Unit,
     onMonochromeChange: (Boolean) -> Unit,
 ) {
@@ -119,23 +120,39 @@ fun DisplaySettingsContent(
         )
         Spacer(modifier = Modifier.height(12.dp))
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "电子墨水屏模式",
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = if (display.isEInkDevice) {
-                        "已识别为墨水屏设备"
-                    } else {
-                        "纯黑文字 · 加实笔画 · 减少残影"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        Column {
+            Text(
+                text = "电子墨水屏模式",
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            Text(
+                text = if (display.isEInkDevice) {
+                    "已识别为墨水屏设备 · 自动模式会开启高对比"
+                } else {
+                    "纯黑文字 · 加实笔画 · 减少残影"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            // 三态而不是布尔开关：手动改过之后仍能回到设备自动识别
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                EInkPreference.values().forEach { preference ->
+                    FilterChip(
+                        selected = display.preference == preference,
+                        onClick = { onEInkPreferenceChange(preference) },
+                        label = {
+                            Text(
+                                when (preference) {
+                                    EInkPreference.AUTO -> "自动"
+                                    EInkPreference.ON -> "开启"
+                                    EInkPreference.OFF -> "关闭"
+                                },
+                            )
+                        },
+                    )
+                }
             }
-            Switch(checked = display.enabled, onCheckedChange = onEInkToggle)
         }
 
         if (display.enabled) {

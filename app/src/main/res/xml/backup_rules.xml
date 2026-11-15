@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 8~11 的旧版全量备份规则。
+    默认备份全部应用数据（书签、历史、阅读位置/标注都是用户数据，换机应保留）；
+    模板里原来的 device.xml 并不存在，等于没有排除任何东西。
+    这里只排除跨设备恢复后无效、且可能夹带本机路径与临时签名的下载记录。
+-->
 <full-backup-content>
-    <exclude domain="sharedpref" path="device.xml" />
+    <exclude domain="sharedpref" path="download_manager.xml" />
 </full-backup-content>

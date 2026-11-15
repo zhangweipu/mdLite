@@ -1,4 +1,11 @@
 [versions]
+# SDK 版本集中在这里。升级 targetSdk 到 35 时：
+#   1. 本地/CI 需安装 platforms;android-35（compileSdk 同步升 35 时必需）；
+#   2. AGP 需升到 8.6+ 才能完整支持 compileSdk 35（8.3.1 会有兼容性警告）；
+#   3. targetSdk 35 起系统强制 edge-to-edge，需真机回归所有页面的系统栏避让。
+minSdk = "24"
+compileSdk = "34"
+targetSdk = "35"
 agp = "8.3.1"
 kotlin = "2.0.21"
 ksp = "2.0.21-1.0.28"

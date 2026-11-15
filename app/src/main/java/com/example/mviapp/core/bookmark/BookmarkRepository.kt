@@ -1,14 +1,18 @@
 package com.example.mviapp.core.bookmark
 
 import android.content.Context
+import com.example.mviapp.core.storage.JsonListStore
+import com.example.mviapp.core.storage.SharedPrefsStringStore
+import com.example.mviapp.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -44,49 +48,58 @@ interface BookmarkRepository {
 }
 
 /**
- * 基于 SharedPreferences 的书签实现
+ * 基于 SharedPreferences + [JsonListStore] 的书签实现。
  *
- * 轻量级存储，不依赖 Room 等数据库，低配设备也能流畅运行。
+ * 读-改-写统一在 [JsonListStore] 的互斥锁内完成，避免并发覆盖；
+ * JSON 损坏时拒绝写入，不会用空列表覆盖用户数据。
  */
 @Singleton
 class SharedPreferencesBookmarkRepository @Inject constructor(
-    @ApplicationContext private val context: Context,
+    @ApplicationContext context: Context,
+    @ApplicationScope private val appScope: CoroutineScope,
 ) : BookmarkRepository {
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val store = JsonListStore(
+        store = SharedPrefsStringStore(prefs),
+        key = KEY_BOOKMARKS,
+        serializer = ListSerializer(Bookmark.serializer()),
+    )
 
     private val _bookmarks = MutableStateFlow<List<Bookmark>>(emptyList())
     override val bookmarks: StateFlow<List<Bookmark>> = _bookmarks.asStateFlow()
 
     init {
-        _bookmarks.value = readAll().sortedByDescending { it.createdAt }
+        // 构造时同步读盘会阻塞主线程，改为应用级作用域异步加载
+        appScope.launch(Dispatchers.IO) {
+            _bookmarks.value = store.read().sortedByDescending { it.createdAt }
+        }
     }
 
     override suspend fun getAll(): List<Bookmark> = withContext(Dispatchers.IO) {
-        readAll().sortedByDescending { it.createdAt }
+        store.read().sortedByDescending { it.createdAt }.also { _bookmarks.value = it }
     }
 
     override suspend fun add(title: String, url: String) {
         val id = url.toMd5()
-        val existing = _bookmarks.value.firstOrNull { it.id == id }
-        if (existing != null) return // 已存在则不重复添加
-
-        val bookmark = Bookmark(
-            id = id,
-            title = title.ifBlank { url },
-            url = url,
-        )
-        val updated = listOf(bookmark) + _bookmarks.value
-        _bookmarks.value = updated
-        withContext(Dispatchers.IO) { saveAll(updated) }
+        withContext(Dispatchers.IO) {
+            val next = store.mutate { current ->
+                if (current.any { it.id == id }) {
+                    current
+                } else {
+                    listOf(Bookmark(id = id, title = title.ifBlank { url }, url = url)) + current
+                }
+            }
+            _bookmarks.value = next.sortedByDescending { it.createdAt }
+        }
     }
 
     override suspend fun remove(url: String) {
         val id = url.toMd5()
-        val updated = _bookmarks.value.filterNot { it.id == id }
-        _bookmarks.value = updated
-        withContext(Dispatchers.IO) { saveAll(updated) }
+        withContext(Dispatchers.IO) {
+            val next = store.mutate { current -> current.filterNot { it.id == id } }
+            _bookmarks.value = next.sortedByDescending { it.createdAt }
+        }
     }
 
     override suspend fun isBookmarked(url: String): Boolean {
@@ -112,21 +125,6 @@ class SharedPreferencesBookmarkRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             prefs.edit().putString(KEY_LAST_VISITED, url).apply()
         }
-    }
-
-    // ==================== 私有方法 ====================
-
-    private fun readAll(): List<Bookmark> {
-        val raw = prefs.getString(KEY_BOOKMARKS, null) ?: return emptyList()
-        return runCatching {
-            json.decodeFromString(ListSerializer(Bookmark.serializer()), raw)
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveAll(items: List<Bookmark>) {
-        prefs.edit()
-            .putString(KEY_BOOKMARKS, json.encodeToString(ListSerializer(Bookmark.serializer()), items))
-            .apply()
     }
 
     private fun String.toMd5(): String {

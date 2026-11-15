@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 12+ 的云备份 / 设备迁移规则，与 backup_rules.xml 保持一致。
+    不写 <include> 即默认包含全部数据，只需列出排除项；
+    原来的 device.xml 是不存在的文件名，device-transfer 的 include 还把下载记录一并带走了。
+-->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="sharedpref" path="device.xml" />
+        <exclude domain="sharedpref" path="download_manager.xml" />
     </cloud-backup>
     <device-transfer>
-        <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="download_manager.xml" />
     </device-transfer>
 </data-extraction-rules>

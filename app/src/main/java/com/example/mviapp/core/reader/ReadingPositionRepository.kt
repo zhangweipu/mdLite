@@ -1,12 +1,13 @@
 package com.example.mviapp.core.reader
 
 import android.content.Context
+import com.example.mviapp.core.storage.JsonListStore
+import com.example.mviapp.core.storage.SharedPrefsStringStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -41,37 +42,37 @@ interface ReadingPositionRepository {
 }
 
 /**
- * 基于 SharedPreferences + JSON 的实现
+ * 基于 SharedPreferences + [JsonListStore] 的实现。
+ *
+ * 退出页面时的 appScope 写盘与滚动节流写盘共用同一把锁，不会乱序覆盖。
  */
 @Singleton
 class SharedPreferencesReadingPositionRepository @Inject constructor(
-    @ApplicationContext private val context: Context,
+    @ApplicationContext context: Context,
 ) : ReadingPositionRepository {
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val store = JsonListStore(
+        store = SharedPrefsStringStore(prefs),
+        key = KEY_POSITIONS,
+        serializer = ListSerializer(PositionRecord.serializer()),
+    )
 
-    override suspend fun save(source: String, index: Int, offset: Int) = withContext(Dispatchers.IO) {
-        val updated = buildList {
-            add(PositionRecord(source = source, index = index, offset = offset))
-            addAll(readAll().filter { it.source != source })
-        }.take(MAX_RECORDS)
-        prefs.edit()
-            .putString(KEY_POSITIONS, json.encodeToString(ListSerializer(PositionRecord.serializer()), updated))
-            .apply()
+    override suspend fun save(source: String, index: Int, offset: Int) {
+        withContext(Dispatchers.IO) {
+            store.mutate { current ->
+                buildList {
+                    add(PositionRecord(source = source, index = index, offset = offset))
+                    addAll(current.filter { it.source != source })
+                }.take(MAX_RECORDS)
+            }
+        }
     }
 
     override suspend fun get(source: String): SavedScrollPosition? = withContext(Dispatchers.IO) {
-        readAll()
+        store.read()
             .firstOrNull { it.source == source }
             ?.let { SavedScrollPosition(index = it.index, offset = it.offset) }
-    }
-
-    private fun readAll(): List<PositionRecord> {
-        val raw = prefs.getString(KEY_POSITIONS, null) ?: return emptyList()
-        return runCatching {
-            json.decodeFromString(ListSerializer(PositionRecord.serializer()), raw)
-        }.getOrDefault(emptyList())
     }
 
     private companion object {

@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.FlingBehavior
 import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.ScrollScope
@@ -32,16 +32,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -57,6 +61,9 @@ import androidx.compose.ui.unit.dp
 import com.example.mviapp.core.ui.config.LocalAppDimens
 import com.example.mviapp.core.ui.display.MdReaderDisplay
 
+/** AnnotatedString 上用于标记链接目标的 tag */
+internal const val LINK_ANNOTATION_TAG = "md_link_url"
+
 /**
  * Markdown 渲染组件。
  *
@@ -70,23 +77,30 @@ import com.example.mviapp.core.ui.display.MdReaderDisplay
  * @param restoreOffset  恢复的滚动偏移
  * @param highlights     已标记（高亮）的内容块索引
  * @param onToggleHighlight 长按段落时回调（块索引 + 摘要文本）
+ * @param onLinkClick    点击行内链接时回调，参数是 Markdown 里书写的原始 url
  */
 @Composable
 fun MarkdownContent(
     blocks: List<MarkdownParser.MdBlock>,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(0.dp),
-    listState: LazyListState = rememberLazyListState(),
+    listState: LazyListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() },
     restoreIndex: Int = 0,
     restoreOffset: Int = 0,
     highlights: Set<Int> = emptySet(),
     onToggleHighlight: (Int, String) -> Unit = { _, _ -> },
+    onLinkClick: (String) -> Unit = {},
 ) {
     val dimens = LocalAppDimens.current
     val style = rememberMarkdownStyle()
 
-    // 内容解析完成后恢复上次阅读位置（索引越界时自动收敛到末尾）
-    LaunchedEffect(blocks) {
+    // 内容解析完成后恢复上次阅读位置（索引越界时自动收敛到末尾）。
+    // 恢复只在本次页面生命周期里做一次：旋转后列表状态由 rememberSaveable 保留，
+    // 若再用打开时的磁盘位置覆盖，就会把用户当前位置强行拉回章首。
+    val restoreApplied = rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(blocks, restoreIndex, restoreOffset) {
+        if (restoreApplied.value || blocks.isEmpty()) return@LaunchedEffect
+        restoreApplied.value = true
         if (restoreIndex > 0) {
             val maxIndex = (blocks.size - 1).coerceAtLeast(0)
             listState.scrollToItem(
@@ -114,6 +128,7 @@ fun MarkdownContent(
                     block = block,
                     highlighted = index in highlights,
                     style = style,
+                    onLinkClick = onLinkClick,
                     onLongPress = {
                         onToggleHighlight(index, MarkdownParser.blockPreview(block))
                     },
@@ -136,13 +151,20 @@ private object NoFlingBehavior : FlingBehavior {
     override suspend fun ScrollScope.performFling(initialVelocity: Float): Float = 0f
 }
 
-/** 可标记内容块：长按任意块级元素切换高亮 */
+/**
+ * 可标记内容块：长按任意块级元素切换高亮。
+ *
+ * 手势分工：文字区域由 [LinkableText] 同时接管「点击链接」和「长按高亮」；
+ * 外层 [combinedClickable] 只负责代码块、分割线、留白等没有子手势的区域。
+ * 两者不会重复触发——子级按下事件被消费后，父级不会再收到同一次手势。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun HighlightableBlock(
     block: MarkdownParser.MdBlock,
     highlighted: Boolean,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
     onLongPress: () -> Unit,
 ) {
     val colors = style.colors
@@ -184,16 +206,28 @@ private fun HighlightableBlock(
             .padding(4.dp),
     ) {
         when (block) {
-            is MarkdownParser.MdBlock.Heading -> HeadingBlock(block, style)
-            is MarkdownParser.MdBlock.Paragraph -> Text(
+            is MarkdownParser.MdBlock.Heading -> HeadingBlock(
+                block, style, onLinkClick, onLongPress,
+            )
+            is MarkdownParser.MdBlock.Paragraph -> LinkableText(
                 text = inlineText(block.content, style),
                 style = style.bodyLarge,
+                onLinkClick = onLinkClick,
+                onLongPress = onLongPress,
             )
             is MarkdownParser.MdBlock.CodeBlock -> CodeBlock(block, style)
-            is MarkdownParser.MdBlock.Blockquote -> BlockquoteBlock(block, style)
-            is MarkdownParser.MdBlock.UnorderedList -> BulletListBlock(block, style)
-            is MarkdownParser.MdBlock.OrderedList -> NumberedListBlock(block, style)
-            is MarkdownParser.MdBlock.Table -> TableBlock(block, style)
+            is MarkdownParser.MdBlock.Blockquote -> BlockquoteBlock(
+                block, style, onLinkClick, onLongPress,
+            )
+            is MarkdownParser.MdBlock.UnorderedList -> BulletListBlock(
+                block, style, onLinkClick, onLongPress,
+            )
+            is MarkdownParser.MdBlock.OrderedList -> NumberedListBlock(
+                block, style, onLinkClick, onLongPress,
+            )
+            is MarkdownParser.MdBlock.Table -> TableBlock(
+                block, style, onLinkClick, onLongPress,
+            )
             MarkdownParser.MdBlock.HorizontalRule -> HorizontalDivider(
                 thickness = if (style.params.highContrast) 2.dp else 1.dp,
                 color = colors.divider,
@@ -202,10 +236,57 @@ private fun HighlightableBlock(
     }
 }
 
+/**
+ * 渲染带链接的行内文本。
+ *
+ * 没有用 ClickableText：它会消费按下事件，导致父级 combinedClickable 收不到长按，
+ * 「长按段落加高亮」会整块失效。这里用同一个手势检测器同时处理 tap 与 long press，
+ * 命中 [LINK_ANNOTATION_TAG] 才回调链接，其余位置只保留长按。
+ */
+@Composable
+private fun LinkableText(
+    text: AnnotatedString,
+    style: TextStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
+    modifier: Modifier = Modifier,
+    softWrap: Boolean = true,
+) {
+    val layoutResult = remember { mutableStateOf<TextLayoutResult?>(null) }
+    // pointerInput 的 key 固定，用 updated state 保证回调始终是最新值
+    val currentText = rememberUpdatedState(text)
+    val currentOnLinkClick = rememberUpdatedState(onLinkClick)
+    val currentOnLongPress = rememberUpdatedState(onLongPress)
+    Text(
+        text = text,
+        modifier = modifier.then(
+            Modifier.pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { position ->
+                        val layout = layoutResult.value ?: return@detectTapGestures
+                        val offset = layout.getOffsetForPosition(position)
+                        val url = currentText.value
+                            .getStringAnnotations(LINK_ANNOTATION_TAG, offset, offset)
+                            .firstOrNull()
+                            ?.item
+                        if (url != null) currentOnLinkClick.value(url)
+                    },
+                    onLongPress = { currentOnLongPress.value() },
+                )
+            },
+        ),
+        style = style,
+        softWrap = softWrap,
+        onTextLayout = { layoutResult.value = it },
+    )
+}
+
 @Composable
 private fun TableBlock(
     block: MarkdownParser.MdBlock.Table,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val colors = style.colors
     val shape = RoundedCornerShape(style.cornerRadius)
@@ -237,6 +318,8 @@ private fun TableBlock(
                 isHeader = true,
                 shaded = false,
                 style = style,
+                onLinkClick = onLinkClick,
+                onLongPress = onLongPress,
             )
             block.rows.forEachIndexed { rowIndex, row ->
                 HorizontalDivider(
@@ -250,6 +333,8 @@ private fun TableBlock(
                     isHeader = false,
                     shaded = style.params.zebraStripes && rowIndex % 2 == 1,
                     style = style,
+                    onLinkClick = onLinkClick,
+                    onLongPress = onLongPress,
                 )
             }
         }
@@ -264,6 +349,8 @@ private fun TableRow(
     isHeader: Boolean,
     shaded: Boolean,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val colors = style.colors
     Row(
@@ -284,6 +371,8 @@ private fun TableRow(
                 width = columnWidths.getOrElse(index) { MIN_COLUMN_WIDTH },
                 isHeader = isHeader,
                 style = style,
+                onLinkClick = onLinkClick,
+                onLongPress = onLongPress,
             )
             if (index < cells.lastIndex) {
                 VerticalDivider(
@@ -303,35 +392,41 @@ private fun TableCell(
     width: Dp,
     isHeader: Boolean,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
-    Text(
+    val base = if (isHeader) {
+        style.bodyLarge.copy(
+            fontWeight = if (style.params.highContrast) {
+                FontWeight.Bold
+            } else {
+                FontWeight.SemiBold
+            },
+        )
+    } else {
+        style.bodyMedium
+    }
+    LinkableText(
         text = text,
+        style = base.copy(
+            textAlign = when (alignment) {
+                MarkdownParser.TableAlignment.Left -> TextAlign.Start
+                MarkdownParser.TableAlignment.Center -> TextAlign.Center
+                MarkdownParser.TableAlignment.Right -> TextAlign.End
+            },
+        ),
         modifier = Modifier
             .width(width)
             .padding(horizontal = CELL_HORIZONTAL_PADDING, vertical = 10.dp),
-        textAlign = when (alignment) {
-            MarkdownParser.TableAlignment.Left -> TextAlign.Start
-            MarkdownParser.TableAlignment.Center -> TextAlign.Center
-            MarkdownParser.TableAlignment.Right -> TextAlign.End
-        },
-        style = if (isHeader) {
-            style.bodyLarge.copy(
-                fontWeight = if (style.params.highContrast) {
-                    FontWeight.Bold
-                } else {
-                    FontWeight.SemiBold
-                },
-            )
-        } else {
-            style.bodyMedium
-        },
+        onLinkClick = onLinkClick,
+        onLongPress = onLongPress,
     )
 }
 
 /** 按列测量单元格文本，返回统一的列宽（含内边距，限制在最小/最大之间） */
 private fun computeColumnWidths(
     block: MarkdownParser.MdBlock.Table,
-    textMeasurer: TextMeasurer,
+    textMeasurer: androidx.compose.ui.text.TextMeasurer,
     style: MarkdownStyle,
     density: Density,
 ): List<Dp> {
@@ -374,12 +469,16 @@ private val CELL_HORIZONTAL_PADDING = 12.dp
 private fun HeadingBlock(
     block: MarkdownParser.MdBlock.Heading,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val base = style.heading[block.level.coerceIn(1, 6) - 1]
     val color = if (block.level == 1) style.colors.heading else style.colors.text
-    Text(
+    LinkableText(
         text = inlineText(block.content, style),
         style = base.copy(color = color),
+        onLinkClick = onLinkClick,
+        onLongPress = onLongPress,
     )
 }
 
@@ -408,6 +507,7 @@ private fun CodeBlock(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
         ) {
+            // 代码块是纯文本，不做行内解析，长按由外层 combinedClickable 处理
             Text(
                 text = block.code,
                 modifier = Modifier.padding(12.dp),
@@ -423,6 +523,8 @@ private fun CodeBlock(
 private fun BlockquoteBlock(
     block: MarkdownParser.MdBlock.Blockquote,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val shape = RoundedCornerShape(style.cornerRadius)
     val background = if (style.params.highContrast) {
@@ -451,7 +553,7 @@ private fun BlockquoteBlock(
             )
             .padding(12.dp),
     ) {
-        Text(
+        LinkableText(
             text = inlineText(block.content, style),
             style = style.bodyMedium.copy(
                 color = style.colors.quoteText,
@@ -461,6 +563,8 @@ private fun BlockquoteBlock(
                     style.bodyMedium.fontWeight
                 },
             ),
+            onLinkClick = onLinkClick,
+            onLongPress = onLongPress,
         )
     }
 }
@@ -469,6 +573,8 @@ private fun BlockquoteBlock(
 private fun BulletListBlock(
     block: MarkdownParser.MdBlock.UnorderedList,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEach { item ->
@@ -478,9 +584,11 @@ private fun BulletListBlock(
                     style = style.bullet,
                     modifier = Modifier.width(20.dp),
                 )
-                Text(
+                LinkableText(
                     text = inlineText(item, style),
                     style = style.bodyLarge,
+                    onLinkClick = onLinkClick,
+                    onLongPress = onLongPress,
                 )
             }
         }
@@ -491,6 +599,8 @@ private fun BulletListBlock(
 private fun NumberedListBlock(
     block: MarkdownParser.MdBlock.OrderedList,
     style: MarkdownStyle,
+    onLinkClick: (String) -> Unit,
+    onLongPress: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         block.items.forEachIndexed { index, item ->
@@ -500,9 +610,11 @@ private fun NumberedListBlock(
                     style = style.bullet,
                     modifier = Modifier.width(28.dp),
                 )
-                Text(
+                LinkableText(
                     text = inlineText(item, style),
                     style = style.bodyLarge,
+                    onLinkClick = onLinkClick,
+                    onLongPress = onLongPress,
                 )
             }
         }
@@ -511,13 +623,17 @@ private fun NumberedListBlock(
 
 // ==================== 行内渲染 ====================
 
-@Composable
 private fun inlineText(
     inlines: List<MarkdownParser.MdInline>,
     style: MarkdownStyle,
 ): AnnotatedString = inlineAnnotatedString(inlines, style)
 
-/** 构建行内 AnnotatedString，供渲染与列宽测量共用（纯函数） */
+/**
+ * 构建行内 AnnotatedString，供渲染与列宽测量共用（纯函数）。
+ *
+ * 链接在保留链接样式的同时挂上 [LINK_ANNOTATION_TAG] 字符串注释，
+ * [LinkableText] 依据点击位置的字符偏移取出原始 url 并回调。
+ */
 private fun inlineAnnotatedString(
     inlines: List<MarkdownParser.MdInline>,
     style: MarkdownStyle,
@@ -556,14 +672,21 @@ private fun inlineAnnotatedString(
             ) {
                 append(inline.text)
             }
-            is MarkdownParser.MdInline.Link -> withStyle(
-                SpanStyle(
-                    color = colors.link,
-                    textDecoration = TextDecoration.Underline,
-                    fontWeight = if (params.highContrast) FontWeight.Bold else null,
-                ),
-            ) {
-                append(inline.text)
+            is MarkdownParser.MdInline.Link -> {
+                pushStringAnnotation(
+                    tag = LINK_ANNOTATION_TAG,
+                    annotation = inline.url,
+                )
+                withStyle(
+                    SpanStyle(
+                        color = colors.link,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = if (params.highContrast) FontWeight.Bold else null,
+                    ),
+                ) {
+                    append(inline.text)
+                }
+                pop()
             }
         }
     }

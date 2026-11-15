@@ -11,8 +11,10 @@ import com.example.mviapp.core.history.ReadingHistoryRepository
 import com.example.mviapp.core.mvi.MviViewModel
 import com.example.mviapp.core.navigation.Screen
 import com.example.mviapp.core.reader.ReadingPositionRepository
+import com.example.mviapp.di.ApplicationScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -33,9 +35,13 @@ class PdfReaderViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val historyRepository: ReadingHistoryRepository,
     private val positionRepository: ReadingPositionRepository,
+    @ApplicationScope private val appScope: CoroutineScope,
 ) : MviViewModel<PdfReaderIntent, PdfReaderState, PdfReaderEffect>(
     initialState = PdfReaderState.Loading
 ) {
+
+    /** UI 上报的最后页码，供 onCleared 兜底写盘 */
+    private var latestPage: Int? = null
 
     private val filePath: String =
         savedStateHandle.get<String>(Screen.Reader.ARG_FILE_PATH).orEmpty()
@@ -147,7 +153,17 @@ class PdfReaderViewModel @Inject constructor(
 
     private suspend fun savePosition(page: Int) {
         if (filePath.isBlank()) return
+        latestPage = page
         runCatching { positionRepository.save(filePath, page, 0) }
+    }
+
+    /** UI 离开页面时直接写盘：此刻 viewModelScope 已在取消中，不能走 Intent 队列 */
+    fun savePositionNow(page: Int) {
+        if (filePath.isBlank()) return
+        latestPage = page
+        appScope.launch {
+            runCatching { positionRepository.save(filePath, page, 0) }
+        }
     }
 
     private fun closeRenderer() {
@@ -163,6 +179,11 @@ class PdfReaderViewModel @Inject constructor(
         Uri.decode(filePath).substringAfterLast('/').substringAfterLast(':')
 
     override fun onCleared() {
+        latestPage?.let { page ->
+            appScope.launch {
+                runCatching { positionRepository.save(filePath, page, 0) }
+            }
+        }
         closeRenderer()
         super.onCleared()
     }

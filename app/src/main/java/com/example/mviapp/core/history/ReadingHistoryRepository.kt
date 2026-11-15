@@ -1,11 +1,12 @@
 package com.example.mviapp.core.history
 
 import android.content.Context
+import com.example.mviapp.core.storage.JsonListStore
+import com.example.mviapp.core.storage.SharedPrefsStringStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -37,68 +38,84 @@ interface ReadingHistoryRepository {
 }
 
 /**
- * 基于 SharedPreferences + JSON 的实现
+ * 基于 SharedPreferences + [JsonListStore] 的实现。
  *
- * 应用本地持久化，无需新增依赖。
+ * 所有读-改-写串行化，且置顶记录不受 [MAX_RECORDS] 淘汰。
  */
 @Singleton
 class SharedPreferencesHistoryRepository @Inject constructor(
-    @ApplicationContext private val context: Context,
+    @ApplicationContext context: Context,
 ) : ReadingHistoryRepository {
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val store = JsonListStore(
+        store = SharedPrefsStringStore(prefs),
+        key = KEY_RECORDS,
+        serializer = ListSerializer(ReadingRecord.serializer()),
+    )
 
-    override suspend fun add(title: String, source: String) = withContext(Dispatchers.IO) {
-        val existing = readAll().firstOrNull { it.source == source }
-        val updated = buildList {
-            add(
-                ReadingRecord(
-                    title = title,
-                    source = source,
-                    readAt = System.currentTimeMillis(),
-                    pinned = existing?.pinned ?: false,
-                ),
-            )
-            addAll(readAll().filter { it.source != source })
-        }.take(MAX_RECORDS)
-        prefs.edit()
-            .putString(KEY_RECORDS, json.encodeToString(ListSerializer(ReadingRecord.serializer()), updated))
-            .apply()
+    override suspend fun add(title: String, source: String) {
+        withContext(Dispatchers.IO) {
+            store.mutate { current ->
+                val existing = current.firstOrNull { it.source == source }
+                trim(
+                    buildList {
+                        add(
+                            ReadingRecord(
+                                title = title,
+                                source = source,
+                                readAt = System.currentTimeMillis(),
+                                pinned = existing?.pinned ?: false,
+                            ),
+                        )
+                        // 只读一次全表，避免旧实现的两次 readAll 造成不一致
+                        addAll(current.filter { it.source != source })
+                    },
+                )
+            }
+        }
     }
 
-    override suspend fun rename(source: String, newSource: String, newTitle: String) =
+    override suspend fun rename(source: String, newSource: String, newTitle: String) {
         withContext(Dispatchers.IO) {
-            val all = readAll()
-            val existing = all.firstOrNull { it.source == source }
-            val updated = buildList {
-                add(
-                    ReadingRecord(
-                        title = newTitle,
-                        source = newSource,
-                        readAt = existing?.readAt ?: System.currentTimeMillis(),
-                        pinned = existing?.pinned ?: false,
-                    ),
+            store.mutate { current ->
+                val existing = current.firstOrNull { it.source == source }
+                trim(
+                    buildList {
+                        add(
+                            ReadingRecord(
+                                title = newTitle,
+                                source = newSource,
+                                readAt = existing?.readAt ?: System.currentTimeMillis(),
+                                pinned = existing?.pinned ?: false,
+                            ),
+                        )
+                        addAll(current.filter { it.source != source && it.source != newSource })
+                    },
                 )
-                addAll(all.filter { it.source != source && it.source != newSource })
-            }.take(MAX_RECORDS)
-            saveAll(updated)
+            }
         }
+    }
 
-    override suspend fun setPinned(source: String, pinned: Boolean) = withContext(Dispatchers.IO) {
-        val updated = readAll().map { record ->
-            if (record.source == source) record.copy(pinned = pinned) else record
+    override suspend fun setPinned(source: String, pinned: Boolean) {
+        withContext(Dispatchers.IO) {
+            store.mutate { current ->
+                trim(
+                    current.map { record ->
+                        if (record.source == source) record.copy(pinned = pinned) else record
+                    },
+                )
+            }
         }
-        saveAll(updated)
     }
 
     override suspend fun isPinned(source: String): Boolean = withContext(Dispatchers.IO) {
-        readAll().firstOrNull { it.source == source }?.pinned ?: false
+        store.read().firstOrNull { it.source == source }?.pinned ?: false
     }
 
     override suspend fun getRecent(limit: Int): List<ReadingRecord> = withContext(Dispatchers.IO) {
         // 置顶优先，其余按阅读时间倒序
-        readAll()
+        store.read()
             .sortedWith(
                 compareByDescending<ReadingRecord> { it.pinned }
                     .thenByDescending { it.readAt },
@@ -106,26 +123,23 @@ class SharedPreferencesHistoryRepository @Inject constructor(
             .take(limit)
     }
 
-    override suspend fun remove(source: String) = withContext(Dispatchers.IO) {
-        val updated = readAll().filterNot { it.source == source }
-        saveAll(updated)
+    override suspend fun remove(source: String) {
+        withContext(Dispatchers.IO) {
+            store.mutate { current -> current.filterNot { it.source == source } }
+        }
     }
 
-    override suspend fun clear() = withContext(Dispatchers.IO) {
-        saveAll(emptyList())
+    override suspend fun clear() {
+        withContext(Dispatchers.IO) {
+            store.clear()
+        }
     }
 
-    private fun readAll(): List<ReadingRecord> {
-        val raw = prefs.getString(KEY_RECORDS, null) ?: return emptyList()
-        return runCatching {
-            json.decodeFromString(ListSerializer(ReadingRecord.serializer()), raw)
-        }.getOrDefault(emptyList())
-    }
-
-    private fun saveAll(records: List<ReadingRecord>) {
-        prefs.edit()
-            .putString(KEY_RECORDS, json.encodeToString(ListSerializer(ReadingRecord.serializer()), records))
-            .apply()
+    /** 置顶记录全部保留，仅对普通记录应用条数上限 */
+    private fun trim(records: List<ReadingRecord>): List<ReadingRecord> {
+        val (pinned, rest) = records.partition { it.pinned }
+        return pinned.sortedByDescending { it.readAt } +
+            rest.sortedByDescending { it.readAt }.take(MAX_RECORDS)
     }
 
     private companion object {

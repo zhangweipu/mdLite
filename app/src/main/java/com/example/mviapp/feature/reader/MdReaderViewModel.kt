@@ -12,8 +12,11 @@ import com.example.mviapp.core.mvi.MviViewModel
 import com.example.mviapp.core.navigation.Screen
 import com.example.mviapp.core.reader.ReadingPositionRepository
 import com.example.mviapp.core.reader.SavedScrollPosition
+import com.example.mviapp.di.ApplicationScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.io.File
 import javax.inject.Inject
 
 /**
@@ -29,6 +32,7 @@ class MdReaderViewModel @Inject constructor(
     private val historyRepository: ReadingHistoryRepository,
     private val positionRepository: ReadingPositionRepository,
     private val markRepository: ReadingMarkRepository,
+    @ApplicationScope private val appScope: CoroutineScope,
 ) : MviViewModel<MdReaderIntent, MdReaderState, MdReaderEffect>(
     initialState = MdReaderState.Loading
 ) {
@@ -38,6 +42,9 @@ class MdReaderViewModel @Inject constructor(
 
     private val fileTitle: String =
         savedStateHandle.get<String>(Screen.Reader.ARG_TITLE).orEmpty()
+
+    /** UI 上报的最新位置，供 [onCleared] 兜底写盘 */
+    private var latestPosition: Pair<Int, Int>? = null
 
     init {
         dispatch(MdReaderIntent.LoadContent)
@@ -59,10 +66,17 @@ class MdReaderViewModel @Inject constructor(
         updateState { MdReaderState.Loading }
         viewModelScope.launch {
             runCatching {
-                val content = if (filePath.startsWith("content://")) {
-                    repository.readUri(Uri.parse(filePath))
-                } else {
-                    repository.readFile(filePath)
+                // 与 HTML/PDF 阅读器保持一致：content:// 走 ContentResolver，
+                // file:// 读本地文件，其余是 assets 相对路径。此前 file:// 会
+                // 被当成 assets 路径，导致「用其他应用打开」直接进错误页。
+                val content = when {
+                    filePath.startsWith("content://") ->
+                        repository.readUri(Uri.parse(filePath))
+                    filePath.startsWith("file://") -> {
+                        val file = Uri.parse(filePath).path?.let(::File)
+                        file?.readText() ?: error("无法打开文件：$filePath")
+                    }
+                    else -> repository.readFile(filePath)
                 }
                 // 阅读成功后写入阅读记录（首页展示）
                 historyRepository.add(
@@ -95,7 +109,26 @@ class MdReaderViewModel @Inject constructor(
 
     private suspend fun savePosition(index: Int, offset: Int) {
         if (filePath.isBlank()) return
+        latestPosition = index to offset
         runCatching { positionRepository.save(filePath, index, offset) }
+    }
+
+    /** UI 离开页面时直接写盘：此刻 viewModelScope 已在取消中，不能走 Intent 队列 */
+    fun savePositionNow(index: Int, offset: Int) {
+        if (filePath.isBlank()) return
+        latestPosition = index to offset
+        appScope.launch {
+            runCatching { positionRepository.save(filePath, index, offset) }
+        }
+    }
+
+    override fun onCleared() {
+        latestPosition?.let { (index, offset) ->
+            appScope.launch {
+                runCatching { positionRepository.save(filePath, index, offset) }
+            }
+        }
+        super.onCleared()
     }
 
     /** 切换置顶状态（与首页历史记录同步） */

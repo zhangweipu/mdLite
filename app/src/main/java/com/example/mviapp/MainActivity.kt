@@ -16,17 +16,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.SdCard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.DrawerValue
@@ -111,7 +112,7 @@ class MainActivity : ComponentActivity() {
                         // 显示设置面板：抽屉入口与阅读页底部页码点击共用
                         var showDisplaySheet by remember { mutableStateOf(false) }
 
-                        // 系统文件夹选择器：本机存储 / 内存卡都由此授权并浏览
+                        // 系统文件夹选择器：本机存储与内存卡都由此授权并浏览
                         val folderPicker = rememberLauncherForActivityResult(
                             contract = ActivityResultContracts.OpenDocumentTree(),
                         ) { uri ->
@@ -257,6 +258,10 @@ class MainActivity : ComponentActivity() {
                                         scope.launch { drawerState.close() }
                                         navController.navigate(Screen.DownloadList.route)
                                     },
+                                    onBookmarks = {
+                                        scope.launch { drawerState.close() }
+                                        navController.navigate(Screen.Bookmarks.route)
+                                    },
                                     onDisplaySettingsClick = {
                                         scope.launch { drawerState.close() }
                                         showDisplaySheet = true
@@ -293,7 +298,8 @@ class MainActivity : ComponentActivity() {
  * 抽屉菜单内容
  *
  * - 首页：内置文档与最近阅读
- * - 本机存储 / 内存卡：通过系统选择器授权后浏览文件夹，选择 md 文件
+ * - 浏览文件夹：系统选择器授权后浏览目录（本机存储与内存卡都由此进入）
+ * - 收藏夹：浏览器书签的统一入口
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -307,13 +313,16 @@ private fun AppDrawerContent(
     onGithub: () -> Unit,
     onBrowser: () -> Unit,
     onDownloadList: () -> Unit,
+    onBookmarks: () -> Unit,
     onDisplaySettingsClick: () -> Unit,
 ) {
     ModalDrawerSheet {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                // 抽屉内容较长且可滚动，底部菜单要避开手势导航栏
+                .navigationBarsPadding(),
         ) {
             Column(modifier = Modifier.padding(horizontal = 28.dp, vertical = 20.dp)) {
                 Text(
@@ -337,16 +346,10 @@ private fun AppDrawerContent(
             onClick = onHomeClick,
             modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
         )
+        // 系统文件夹选择器同时覆盖本机存储与内存卡，不再放两个行为完全相同的入口
         NavigationDrawerItem(
-            label = { Text("本机存储") },
+            label = { Text("浏览文件夹") },
             icon = { Icon(imageVector = Icons.Default.Storage, contentDescription = null) },
-            selected = false,
-            onClick = onSelectStorage,
-            modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
-        )
-        NavigationDrawerItem(
-            label = { Text("内存卡") },
-            icon = { Icon(imageVector = Icons.Default.SdCard, contentDescription = null) },
             selected = false,
             onClick = onSelectStorage,
             modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
@@ -391,6 +394,13 @@ private fun AppDrawerContent(
                 icon = { Icon(imageVector = Icons.Default.Download, contentDescription = null) },
                 selected = currentRoute == Screen.DownloadList.route,
                 onClick = onDownloadList,
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+            )
+            NavigationDrawerItem(
+                label = { Text("收藏夹") },
+                icon = { Icon(Icons.Filled.Bookmark, contentDescription = null) },
+                selected = currentRoute == Screen.Bookmarks.route,
+                onClick = onBookmarks,
                 modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
             )
 

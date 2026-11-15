@@ -38,6 +38,9 @@ fun AppNavHost(
     navController: NavHostController,
     onOpenDrawer: () -> Unit,
 ) {
+    // 三个阅读页共用一个分发器：网页走内部浏览器、文档走阅读页路由、
+    // 系统协议走 ACTION_VIEW、危险协议给出提示并阻止导航。
+    val openReaderLink = rememberReaderLinkOpener(navController)
     NavHost(
         navController = navController,
         startDestination = Screen.Home.route,
@@ -153,6 +156,7 @@ fun AppNavHost(
                 filePath = filePath,
                 fileTitle = title,
                 onOpenDrawer = onOpenDrawer,
+                onOpenLink = openReaderLink,
             )
         }
 
@@ -190,6 +194,7 @@ fun AppNavHost(
                     filePath = filePath,
                     fileTitle = fileTitle,
                     onOpenDrawer = onOpenDrawer,
+                    onOpenLink = openReaderLink,
                 )
                 DocKind.PDF -> PdfReaderScreen(
                     filePath = filePath,
@@ -200,11 +205,13 @@ fun AppNavHost(
                     filePath = filePath,
                     fileTitle = fileTitle,
                     onOpenDrawer = onOpenDrawer,
+                    onOpenLink = openReaderLink,
                 )
                 else -> MdReaderScreen(
                     filePath = filePath,
                     fileTitle = fileTitle,
                     onOpenDrawer = onOpenDrawer,
+                    onOpenLink = openReaderLink,
                 )
             }
         }

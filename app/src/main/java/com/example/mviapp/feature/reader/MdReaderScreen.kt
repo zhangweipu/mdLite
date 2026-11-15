@@ -1,5 +1,6 @@
 package com.example.mviapp.feature.reader
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
@@ -22,7 +23,7 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import com.example.mviapp.core.ui.AppLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,12 +35,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -48,17 +52,30 @@ import com.example.mviapp.core.common.isTxtFile
 import com.example.mviapp.core.marks.Bookmark
 import com.example.mviapp.core.marks.ParagraphHighlight
 import com.example.mviapp.core.md.MarkdownContent
+import com.example.mviapp.core.md.MarkdownLink
+import com.example.mviapp.core.md.MarkdownLinkResolver
 import com.example.mviapp.core.md.MarkdownParser
 import com.example.mviapp.core.ui.AppTopBar
 import com.example.mviapp.core.ui.config.LocalAppDimens
 import com.example.mviapp.core.ui.rememberAppBarScrollController
 import com.example.mviapp.core.ui.theme.LocalEInkMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Markdown 解析结果：区分加载中、失败与空内容，避免解析期间闪出“空文档” */
+private data class ParseUiState(
+    val blocks: List<MarkdownParser.MdBlock> = emptyList(),
+    val loading: Boolean = false,
+    val error: Boolean = false,
+)
 
 /**
  * Markdown 阅读页
  *
  * 根据导航参数 [filePath] 读取文档，成功后将原文交给 [MarkdownContent] 渲染。
+ * 行内链接由 [MarkdownLinkResolver] 归一化：锚点在本页内滚动，其余目标交给
+ * [onOpenLink]（网页 / 其他文档 / 系统应用）处理。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,27 +83,64 @@ fun MdReaderScreen(
     filePath: String,
     fileTitle: String,
     onOpenDrawer: () -> Unit,
+    onOpenLink: (MarkdownLink) -> Unit = {},
     viewModel: MdReaderViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val topBarController = rememberAppBarScrollController()
     val dimens = LocalAppDimens.current
     val eInkMode = LocalEInkMode.current
     // 内容与滚动状态提升到页面级：顶栏的“添加书签”需要读取当前滚动位置
     val content = (state as? MdReaderState.Success)?.content
-    // txt 按行拆成段落保留换行；其余按 Markdown 解析渲染
-    val blocks = remember(content, filePath) {
-        content?.let {
-            val source = when {
-                filePath.isTxtFile() -> it.lines().joinToString("\n\n") { line -> line.trimEnd() }
-                else -> it
+    // 解析放到 Default 线程池并做异常兜底：畸形文档不应让组合线程抛异常导致闪退
+    val parseState by produceState(
+        initialValue = ParseUiState(loading = content != null),
+        key1 = content,
+        key2 = filePath,
+    ) {
+        val source = content
+        if (source == null) {
+            value = ParseUiState()
+        } else {
+            value = ParseUiState(loading = true)
+            val result = withContext(Dispatchers.Default) {
+                runCatching {
+                    val markdown = if (filePath.isTxtFile()) {
+                        source.lines().joinToString("\n\n") { line -> line.trimEnd() }
+                    } else {
+                        source
+                    }
+                    MarkdownParser.parse(markdown)
+                }
             }
-            MarkdownParser.parse(source)
-        } ?: emptyList()
+            value = result.fold(
+                onSuccess = { ParseUiState(blocks = it) },
+                onFailure = { ParseUiState(error = true) },
+            )
+        }
     }
-    val listState = rememberLazyListState()
+    val blocks = parseState.blocks
+    // 旋转 / 多窗口时保留当前滚动位置，而不是回到打开文档时的磁盘位置
+    val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     var showMarks by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    // 行内链接：只有锚点在本页定位，其余目标（含不支持链接的提示）交给统一分发器
+    fun handleLink(rawUrl: String) {
+        val link = MarkdownLinkResolver.resolve(rawUrl, filePath)
+        if (link is MarkdownLink.Anchor) {
+            val index = MarkdownParser.anchorBlockIndex(blocks, link.slug)
+            if (index >= 0) {
+                // 瞬时滚动而非动画：墨水屏上的滚动动画会留下明显残影
+                scope.launch { listState.scrollToItem(index) }
+            } else {
+                Toast.makeText(context, "未找到对应章节", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            onOpenLink(link)
+        }
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(topBarController.nestedScrollConnection),
@@ -155,43 +209,73 @@ fun MdReaderScreen(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     } else {
-                        CircularProgressIndicator()
+                        AppLoadingIndicator()
                     }
                 }
 
                 is MdReaderState.Success -> {
-                    // 页面离开时保存阅读位置
+                    // 页面离开时直接写盘：此刻 viewModelScope 已在取消中，不能再走 Intent 队列
                     DisposableEffect(viewModel, listState) {
                         onDispose {
-                            viewModel.dispatch(
-                                MdReaderIntent.SavePosition(
-                                    index = listState.firstVisibleItemIndex,
-                                    offset = listState.firstVisibleItemScrollOffset,
-                                ),
+                            viewModel.savePositionNow(
+                                listState.firstVisibleItemIndex,
+                                listState.firstVisibleItemScrollOffset,
                             )
                         }
                     }
-                    MarkdownContent(
-                        blocks = blocks,
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .widthIn(max = dimens.maxContentWidth)
-                            .align(Alignment.TopCenter),
-                        contentPadding = PaddingValues(
-                            start = dimens.screenPadding,
-                            top = dimens.screenPadding,
-                            // 进度条已移除，恢复左右对称边距，正文不再贴着屏幕边缘
-                            end = dimens.screenPadding,
-                            bottom = dimens.screenPadding,
-                        ),
-                        listState = listState,
-                        restoreIndex = s.scrollIndex,
-                        restoreOffset = s.scrollOffset,
-                        highlights = s.highlights.map { it.blockIndex }.toSet(),
-                        onToggleHighlight = { index, preview ->
-                            viewModel.dispatch(MdReaderIntent.ToggleHighlight(index, preview))
-                        },
-                    )
+                    when {
+                        parseState.error -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "文档解析失败，请检查文件内容",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        parseState.loading -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (eInkMode) {
+                                Text("正在解析…", style = MaterialTheme.typography.bodyMedium)
+                            } else {
+                                AppLoadingIndicator()
+                            }
+                        }
+
+                        blocks.isEmpty() -> Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("文档内容为空", style = MaterialTheme.typography.bodyMedium)
+                        }
+
+                        else -> MarkdownContent(
+                            blocks = blocks,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .widthIn(max = dimens.maxContentWidth)
+                                .align(Alignment.TopCenter),
+                            contentPadding = PaddingValues(
+                                start = dimens.screenPadding,
+                                top = dimens.screenPadding,
+                                // 进度条已移除，恢复左右对称边距，正文不再贴着屏幕边缘
+                                end = dimens.screenPadding,
+                                bottom = dimens.screenPadding,
+                            ),
+                            listState = listState,
+                            restoreIndex = s.scrollIndex,
+                            restoreOffset = s.scrollOffset,
+                            highlights = s.highlights.map { it.blockIndex }.toSet(),
+                            onToggleHighlight = { index, preview ->
+                                viewModel.dispatch(MdReaderIntent.ToggleHighlight(index, preview))
+                            },
+                            onLinkClick = { handleLink(it) },
+                        )
+                    }
                 }
 
                 is MdReaderState.Error -> ErrorView(

@@ -131,6 +131,86 @@ class MarkdownParserTest {
     }
 
     @Test
+    fun `table row with extra cells is truncated to header size`() {
+        val blocks = MarkdownParser.parse("a | b\n--- | ---\n1 | 2 | 3\n4 |")
+        val table = blocks.single() as MarkdownParser.MdBlock.Table
+
+        assertEquals(2, table.header.size)
+        assertEquals(2, table.rows.size)
+        assertEquals(2, table.rows[0].size)
+        assertEquals(
+            listOf("1", "2"),
+            table.rows[0].map { (it.single() as MarkdownParser.MdInline.Plain).text },
+        )
+        assertEquals(2, table.rows[1].size)
+    }
+
+    @Test
+    fun `CRLF document keeps headings`() {
+        val blocks = MarkdownParser.parse("# 标题\r\n\r\n正文\r\n")
+
+        assertTrue(blocks.first() is MarkdownParser.MdBlock.Heading)
+    }
+
+    @Test
+    fun `unordered item keeps plus signs in its content`() {
+        val blocks = MarkdownParser.parse("- C++ 与 C#")
+        val list = blocks.single() as MarkdownParser.MdBlock.UnorderedList
+
+        assertEquals(
+            "C++ 与 C#",
+            (list.items.single().single() as MarkdownParser.MdInline.Plain).text,
+        )
+    }
+
+    @Test
+    fun `bare urls become clickable links`() {
+        val blocks = MarkdownParser.parse("访问 https://example.com/a 了解更多")
+
+        val paragraph = blocks.single() as MarkdownParser.MdBlock.Paragraph
+        assertEquals(
+            MarkdownParser.MdInline.Link("https://example.com/a", "https://example.com/a"),
+            paragraph.content[1],
+        )
+        assertEquals(
+            MarkdownParser.MdInline.Plain(" 了解更多"),
+            paragraph.content[2],
+        )
+    }
+
+    @Test
+    fun `trailing punctuation is not part of a bare url`() {
+        val blocks = MarkdownParser.parse("见 https://example.com/a.")
+
+        val paragraph = blocks.single() as MarkdownParser.MdBlock.Paragraph
+        assertEquals(
+            MarkdownParser.MdInline.Link("https://example.com/a", "https://example.com/a"),
+            paragraph.content[1],
+        )
+        assertEquals(MarkdownParser.MdInline.Plain("."), paragraph.content[2])
+    }
+
+    @Test
+    fun `link title and angle brackets are stripped from parsed url`() {
+        val blocks = MarkdownParser.parse("[文档](https://example.com/a \"标题\")")
+
+        val paragraph = blocks.single() as MarkdownParser.MdBlock.Paragraph
+        assertEquals(
+            MarkdownParser.MdInline.Link("文档", "https://example.com/a"),
+            paragraph.content.single(),
+        )
+    }
+
+    @Test
+    fun `anchor index matches normalized chinese heading`() {
+        val blocks = MarkdownParser.parse("# 文档标题\n## 功能特性\n正文\n## 其他")
+
+        assertEquals(1, MarkdownParser.anchorBlockIndex(blocks, "功能特性"))
+        assertEquals(3, MarkdownParser.anchorBlockIndex(blocks, "其他"))
+        assertEquals(-1, MarkdownParser.anchorBlockIndex(blocks, "不存在的章节"))
+    }
+
+    @Test
     fun `chapter indexes use top level headings only`() {
         val blocks = MarkdownParser.parse("# 第一章\n正文内容\n## 小节\n# 第二章")
 

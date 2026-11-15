@@ -16,7 +16,7 @@ sealed class Screen(val route: String) {
     /** 首页 */
     data object Home : Screen("home")
 
-    /** 本地文件夹浏览页（本机存储 / 内存卡） */
+    /** 本地文件夹浏览页（由系统选择器授权，覆盖本机存储与内存卡） */
     data object Files : Screen("files") {
         const val ARG_TREE_URI = "treeUri"
         val routeWithArgs = "$route/{$ARG_TREE_URI}"

@@ -398,4 +398,65 @@ class EpubHtmlFormatterTest {
         assertTrue(themed.contains("font-size: 20px"))
         assertTrue(themed.contains("color: #000000 !important"))
     }
+
+    // ==================== 安全净化 ====================
+
+    @Test
+    fun `sanitizes scripts iframes and inline event handlers`() {
+        val raw = """
+            <html><head>
+            <script>alert(document.location)</script>
+            <link rel="stylesheet" href="../Styles/main.css">
+            </head><body onload="steal()">
+            <iframe src="https://evil.example" srcdoc="<script>x</script>"></iframe>
+            <p>正文</p>
+            <img src="../Images/cover.jpg" onerror="fetch('https://evil.example')">
+            </body></html>
+        """.trimIndent()
+
+        val html = EpubHtmlFormatter.format(raw, chapter).html
+
+        assertFalse(html.contains("<script", ignoreCase = true))
+        assertFalse(html.contains("alert(document.location)"))
+        assertFalse(html.contains("<iframe", ignoreCase = true))
+        assertFalse(html.contains("evil.example"))
+        assertFalse(html.contains("onload", ignoreCase = true))
+        assertFalse(html.contains("onerror", ignoreCase = true))
+        assertFalse(html.contains("srcdoc", ignoreCase = true))
+        assertTrue(html.contains("<p>正文</p>"))
+        assertTrue(html.contains("../Styles/main.css"))
+        assertTrue(html.contains("../Images/cover.jpg"))
+    }
+
+    @Test
+    fun `neutralizes javascript urls meta refresh and base tag`() {
+        val raw = """
+            <html><head>
+            <base href="https://evil.example/">
+            <meta http-equiv="refresh" content="0;url=https://evil.example/">
+            </head><body>
+            <a href="javascript:alert('x')">点我</a>
+            <a href="#chapter2">下一节</a>
+            </body></html>
+        """.trimIndent()
+
+        val html = EpubHtmlFormatter.format(raw, chapter).html
+
+        assertFalse(html.contains("javascript:", ignoreCase = true))
+        assertFalse(html.contains("refresh", ignoreCase = true))
+        assertFalse(html.contains("<base", ignoreCase = true))
+        assertFalse(html.contains("evil.example"))
+        assertTrue(html.contains("href=\"#\""))
+        assertTrue(html.contains("href=\"#chapter2\""))
+    }
+
+    @Test
+    fun `escaped script examples in code blocks survive sanitizing`() {
+        val raw = "<html><body><pre><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre></body></html>"
+
+        val html = EpubHtmlFormatter.format(raw, chapter).html
+
+        assertTrue(html.contains("&lt;script&gt;"))
+        assertTrue(html.contains("&lt;/script&gt;"))
+    }
 }

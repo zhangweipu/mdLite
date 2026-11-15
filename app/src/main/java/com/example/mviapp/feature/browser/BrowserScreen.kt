@@ -3,6 +3,7 @@ package com.example.mviapp.feature.browser
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Bundle
 import android.view.View
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -49,12 +51,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +75,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mviapp.core.ui.AppTopBar
 import com.example.mviapp.core.ui.ObservableWebView
+import com.example.mviapp.core.ui.disableFileUrlCrossOriginAccess
 import com.example.mviapp.core.ui.rememberAppBarScrollController
+import com.example.mviapp.core.ui.theme.LocalEInkMode
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -111,8 +117,11 @@ fun BrowserScreen(
     // 每次加载请求带一个自增 id，因此重复访问同一网址也能正常触发 loadUrl
     val requestSeq = remember { AtomicLong(0) }
     var loadRequest by remember { mutableStateOf<LoadRequest?>(null) }
-    // 页面恢复只做一次，避免 onPageFinished 后重复加载
-    val initialLoaded = remember { mutableStateOf(false) }
+    // 页面恢复只做一次，避免 onPageFinished 后重复加载；旋转后也要保持，
+    // 否则会重新 loadUrl 覆盖 WebView 恢复出来的历史栈与当前页面
+    val initialLoaded = rememberSaveable { mutableStateOf(false) }
+    // WebView 的历史栈与滚动位置：配置变更时保存/恢复，避免回到启动时的网址
+    var webViewState by rememberSaveable { mutableStateOf(Bundle()) }
 
     // 待下载信息保存在 ViewModel 的 SavedStateHandle 中（见 rememberPendingDownload），
     // 系统文件选择器期间 Activity 被回收重建也不会丢失。
@@ -158,7 +167,7 @@ fun BrowserScreen(
     LaunchedEffect(Unit) {
         viewModel.uiEffect.collect { effect ->
             when (effect) {
-                is BrowserEffect.ShowToast -> snackbarHostState.showSnackbar(effect.message)
+                is BrowserEffect.ShowToast -> launch { snackbarHostState.showSnackbar(effect.message) }
                 is BrowserEffect.NavigateToDownloadList -> onNavigateToDownloadList()
                 is BrowserEffect.NavigateToBookmarks -> onNavigateToBookmarks()
                 is BrowserEffect.RequestSaveLocation -> {
@@ -219,7 +228,9 @@ fun BrowserScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    // 全局 edge-to-edge：后退/前进按钮不能压在手势导航栏下面
+                    .navigationBarsPadding(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -252,13 +263,16 @@ fun BrowserScreen(
                 request = loadRequest,
                 callbacks = callbacks,
                 onWebViewScroll = topBarController::onWebViewScroll,
+                savedState = webViewState,
+                onSaveState = { webViewState = it },
                 modifier = Modifier.fillMaxSize(),
             )
 
             // 进度条以浮层形式盖在 WebView 顶部，而不是作为 Column 的一项。
             // 之前进度条出现/消失会改变 WebView 高度，触发网页重新布局，
             // 这是加载瞬间和滚动时最明显的卡顿与跳动来源。
-            if (state.isLoading) {
+            // 墨水屏不画无限循环进度动画：刷新慢会持续留下残影
+            if (state.isLoading && !LocalEInkMode.current) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -394,6 +408,9 @@ private class WebViewHolder {
 
     /** 已交给 WebView 处理的请求 id，避免 update 阶段重复 loadUrl */
     var handledRequestId: Long = -1L
+
+    /** 本次 WebView 是由状态恢复创建的，update 阶段要跳过首次 loadUrl */
+    var restoredFromState: Boolean = false
 }
 
 /**
@@ -458,6 +475,8 @@ private fun WebViewContent(
     request: LoadRequest?,
     callbacks: BrowserWebViewCallbacks,
     onWebViewScroll: (Int) -> Unit,
+    savedState: Bundle,
+    onSaveState: (Bundle) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -480,6 +499,7 @@ private fun WebViewContent(
         factory = { context ->
             // WebView 重建后需要重新处理当前请求
             holder.handledRequestId = -1L
+            holder.restoredFromState = false
             ObservableWebView(context).apply {
                 // 原生 WebView 不参与 Compose 嵌套滚动，手动同步滚动位置
                 onScrollYChanged = onWebViewScroll
@@ -498,9 +518,11 @@ private fun WebViewContent(
                     // 标准 HTTP 缓存，减少重复网络请求
                     cacheMode = WebSettings.LOAD_DEFAULT
 
-                    // 安全：禁用文件访问，只允许 content URI
+                    // 安全：禁用文件访问，只允许 content URI；
+                    // Android 10 以下这两个跨域开关默认是 true，必须显式关掉
                     allowFileAccess = false
                     allowContentAccess = true
+                    disableFileUrlCrossOriginAccess()
 
                     // 媒体：需要用户手势才播放（节省流量和电量）
                     mediaPlaybackRequiresUserGesture = true
@@ -554,17 +576,31 @@ private fun WebViewContent(
                 }
 
                 holder.view = this
+                // 配置变更重建：restoreState 带回历史栈与当前页面，不再重新 loadUrl；
+                // 并同步一次标题与前进/后退按钮状态
+                if (!savedState.isEmpty && restoreState(savedState) != null) {
+                    holder.restoredFromState = true
+                    holder.handledRequestId = request?.id ?: -1L
+                    callbacks.onPageFinished(url, this)
+                }
             }
         },
         update = { view ->
-            // 只有在出现新的加载请求时才调用 loadUrl；
-            // 用 id 而不是"url 是否等于 view.url"判断，重复访问同一网址也能生效。
-            if (request != null && request.id != holder.handledRequestId) {
+            if (holder.restoredFromState) {
+                // 跳过一次：避免 loadUrl 把刚恢复的页面覆盖掉
+                holder.restoredFromState = false
+            } else if (request != null && request.id != holder.handledRequestId) {
+                // 只有在出现新的加载请求时才调用 loadUrl；
+                // 用 id 而不是"url 是否等于 view.url"判断，重复访问同一网址也能生效。
                 holder.handledRequestId = request.id
                 view.loadUrl(request.url)
             }
         },
         onRelease = { view ->
+            // 先保存状态再销毁：旋转 / 多窗口重建时可恢复历史栈与滚动位置
+            val bundle = Bundle()
+            view.saveState(bundle)
+            onSaveState(bundle)
             holder.view = null
             view.stopLoading()
             view.destroy()

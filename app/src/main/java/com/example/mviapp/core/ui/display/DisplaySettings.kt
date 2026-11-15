@@ -90,6 +90,7 @@ class DisplaySettings @Inject constructor(
         isEInkDevice = isEInkDevice,
     )
 
+    @Synchronized
     private fun update(block: (DisplayState) -> DisplayState) {
         val next = block(_state.value)
         if (next == _state.value) return

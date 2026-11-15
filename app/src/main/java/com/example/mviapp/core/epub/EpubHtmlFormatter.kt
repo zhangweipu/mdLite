@@ -11,8 +11,8 @@ package com.example.mviapp.core.epub
  * 2. 能横滑：不少 EPUB 自带 `<meta name="viewport" content="width=1200">` 或
  *    固定像素宽度容器，配合 `useWideViewPort` 后内容宽于屏幕。
  *
- * 这里统一做：编码规范化 → 摘掉书籍自带 viewport → 重写资源 URL →
- * 注入高优先级阅读样式（含 `overflow-x: hidden`）。固定版式（漫画/画册）
+ * 这里统一做：编码规范化 → 净化活动内容 → 摘掉书籍自带 viewport →
+ * 重写资源 URL → 注入高优先级阅读样式（含 `overflow-x: hidden`）。固定版式（漫画/画册）
  * 单独识别并保留其设计宽度，交由 WebView 整体缩放，避免把页面压扁。
  *
  * 主题配色不写死在 HTML 里：样式中留 [THEME_PLACEHOLDER] 占位，
@@ -36,7 +36,7 @@ object EpubHtmlFormatter {
         /** 已解压资源的 ZIP 根相对路径集合，用于把找不到的图片按文件名兜底 */
         assets: Set<String> = emptySet(),
     ): Result {
-        var html = normalizeCharset(rawHtml)
+        var html = sanitize(normalizeCharset(rawHtml))
         val viewportContents = VIEWPORT_META.findAll(html)
             .mapNotNull { META_CONTENT.find(it.value)?.groupValues?.get(1) }
             .toList()
@@ -63,6 +63,56 @@ object EpubHtmlFormatter {
         html = injectHead(html, fixedLayout, fixedWidth)
         return Result(html, fixedLayout)
     }
+
+    // ==================== 安全净化 ====================
+
+    /**
+     * EPUB 是从外部导入的不可信内容：章节 XHTML 里可能夹带 `<script>`、`onload`、
+     * `javascript:` 链接、`<iframe>` 或 `<meta refresh>`。渲染层虽然关掉了 WebView 的 JS，
+     * 但把活动内容留在 DOM 里仍有风险（例如换一台设备/系统版本后 WebView 策略不同，
+     * 或 iframe / meta refresh 在 JS 关闭时依然生效）。这里在字符串层先净化一次。
+     *
+     * 只删「可执行/可跳转」的内容，保留 `<link rel=stylesheet>`、`<img>`、内联样式与正文；
+     * 已被实体化的代码示例（`&lt;script&gt;`）不会被误伤。
+     */
+    private fun sanitize(html: String): String {
+        var out = ACTIVE_BLOCK.replace(html, "")
+        out = ACTIVE_SINGLE.replace(out, "")
+        out = META_REFRESH.replace(out, "")
+        out = BASE_TAG.replace(out, "")
+        out = EVENT_ATTR.replace(out, "")
+        out = SRCDOC_ATTR.replace(out, "")
+        return JS_URL.replace(out) { match ->
+            val quote = match.groupValues[2]
+            "${match.groupValues[1]}=${quote}#${quote}"
+        }
+    }
+
+    private val ACTIVE_BLOCK = Regex(
+        """<(script|iframe|object|embed|applet)\b[^>]*>.*?</\1>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val ACTIVE_SINGLE = Regex(
+        """<(script|iframe|object|embed|applet)\b[^>]*>""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val META_REFRESH = Regex(
+        """<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BASE_TAG = Regex("""<base\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val EVENT_ATTR = Regex(
+        """\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SRCDOC_ATTR = Regex(
+        """\ssrcdoc\s*=\s*(?:"[^"]*"|'[^']*')""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val JS_URL = Regex(
+        """\b(href|src|xlink:href|action|poster|data)\s*=\s*(["'])\s*javascript:.*?\2""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
 
     // ==================== head / 样式 ====================
 

@@ -57,6 +57,9 @@ class BookmarksViewModel @Inject constructor(
             // 逐条删除（保持与 Flow 同步）
             val current = repository.getAll()
             current.forEach { repository.remove(it.url) }
+            // 连续 N 次 Flow 广播下 collectLatest 会取消中间的更新，
+            // 这里直接收敛列表，避免清空后界面上短暂残留旧书签。
+            updateState { it.copy(items = emptyList()) }
             emitEffect(BookmarksEffect.ShowToast("已清空收藏夹"))
         }
     }

@@ -25,7 +25,7 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import com.example.mviapp.core.ui.AppLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +37,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,7 +91,7 @@ fun GithubScreen(
     LaunchedEffect(Unit) {
         viewModel.uiEffect.collect { effect ->
             if (effect is GithubEffect.ShowToast) {
-                snackbarHostState.showSnackbar(effect.message)
+                launch { snackbarHostState.showSnackbar(effect.message) }
             }
         }
     }
@@ -121,7 +122,7 @@ fun GithubScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
+                        AppLoadingIndicator()
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = "正在加载 ${s.owner}/${s.repo}…",

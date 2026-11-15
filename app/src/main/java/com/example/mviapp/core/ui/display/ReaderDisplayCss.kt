@@ -26,6 +26,52 @@ object ReaderDisplayCss {
     /** E-ink 模式下的正文基准字号（px），普通模式是 18px */
     private const val BASE_FONT_PX = 20f
 
+    /**
+     * 章节 HTML 的基础底色。WebView 默认是白底，系统深色模式下不注入样式会
+     * 出现一整块刺眼白屏；墨水屏模式则用浅色基础色，随后由 [highContrast] 覆盖。
+     */
+    fun baseTheme(dark: Boolean): String = if (dark) {
+        "html,body{background-color:#121316 !important;color:#E6E1DB !important;}" +
+            "a{color:#8AB4F8 !important;}"
+    } else {
+        "html,body{background-color:#FFFFFF !important;color:#202124 !important;}" +
+            "a{color:#1A73E8 !important;}"
+    }
+
+    /**
+     * 系统深色模式的正文配色补充规则，注入在书籍自带 CSS 之后。
+     *
+     * 只覆盖背景、正文文字、链接、代码块与边框，不强行改写图片；
+     * 墨水屏模式优先使用 [highContrast] 的纯白底黑字，不走这里。
+     */
+    fun dark(): String = """
+        /* ===== 深色模式阅读底色 ===== */
+        html, html body {
+            background-color: #121316 !important;
+            color: #E6E1DB !important;
+        }
+        html body p, html body div, html body li, html body td, html body th,
+        html body h1, html body h2, html body h3, html body h4, html body h5,
+        html body h6, html body span, html body blockquote, html body section,
+        html body article, html body em, html body strong, html body b {
+            color: #E6E1DB !important;
+        }
+        html body pre, html body code, html body kbd, html body samp, html body tt {
+            background-color: #1E2024 !important;
+            color: #E6E1DB !important;
+            border-color: #5A5F66 !important;
+        }
+        html body table, html body th, html body td,
+        html body blockquote, html body hr { border-color: #5A5F66 !important; }
+        html body mark, html body ins {
+            background-color: #4A3F1F !important;
+            color: #FFE9A8 !important;
+        }
+        /* 放在最后，压过上面通用文字色 */
+        html body a, html body a * { color: #8AB4F8 !important; }
+        /* ===== 深色模式结束 ===== */
+    """.trimIndent()
+
     fun highContrast(textScale: Float = 1f, monochrome: Boolean = false): String {
         val scale = textScale.coerceIn(0.8f, 1.6f)
         val fontPx = formatPx(BASE_FONT_PX * scale)

@@ -91,4 +91,31 @@ class ReaderDisplayCssTest {
         val raw = "<html><head><meta name=\"viewport\" content=\"width=1200\"></head></html>"
         assertEquals(raw, ReaderDisplayCss.injectInto(raw, ""))
     }
+
+    @Test
+    fun `base theme follows system dark mode`() {
+        val dark = ReaderDisplayCss.baseTheme(dark = true)
+        assertTrue(dark.contains("#121316"))
+        assertTrue(dark.contains("#E6E1DB"))
+        assertTrue(dark.contains("#8AB4F8"))
+        assertFalse(dark.contains("#FFFFFF"))
+
+        val light = ReaderDisplayCss.baseTheme(dark = false)
+        assertTrue(light.contains("#FFFFFF"))
+        assertTrue(light.contains("#1A73E8"))
+    }
+
+    @Test
+    fun `dark css overrides body background and keeps link rule last`() {
+        val css = ReaderDisplayCss.dark()
+        assertTrue(css.contains("html, html body"))
+        assertTrue(css.contains("background-color: #121316 !important"))
+        // 链接规则写在通用文字色之后，才能压过同特异性的正文色
+        assertTrue(
+            css.indexOf("html body a, html body a *") >
+                css.indexOf("html body p, html body div"),
+        )
+        // 深色模式不改写图片，避免书内插图被反色
+        assertFalse(css.contains("filter:"))
+    }
 }

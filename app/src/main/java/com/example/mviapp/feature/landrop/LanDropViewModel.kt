@@ -9,6 +9,7 @@ import com.example.mviapp.core.history.ReadingHistoryRepository
 import com.example.mviapp.core.mvi.MviViewModel
 import com.example.mviapp.core.network.LanDropClient
 import com.example.mviapp.core.network.LanDropDiscovery
+import com.example.mviapp.core.network.LanDropTargetValidator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.launch
@@ -51,6 +52,11 @@ class LanDropViewModel @Inject constructor(
         discovery = LanDropDiscovery(context).also { d ->
             d.startDiscovery(object : LanDropDiscovery.Callback {
                 override fun onServiceFound(host: String, port: Int, name: String) {
+                    // NSD 理应只返回局域网地址，仍校验一次，防止被伪造的服务指向公网
+                    if (!LanDropTargetValidator.isAllowed(host)) {
+                        updateState { LanDropState.Error("发现的服务地址不在局域网内：$host") }
+                        return
+                    }
                     connect(baseUrl = "http://$host:$port", deviceName = name, host = host, port = port)
                 }
 
@@ -89,6 +95,11 @@ class LanDropViewModel @Inject constructor(
         val portValue = port.trim().toIntOrNull()
         if (trimmedHost.isBlank() || portValue == null || portValue !in 1..65535) {
             emitEffect(LanDropEffect.ShowToast("请输入正确的 IP 和端口"))
+            return
+        }
+        // 明文 HTTP 只允许发给本机 / 局域网设备（见 LanDropTargetValidator）
+        if (!LanDropTargetValidator.isAllowed(trimmedHost)) {
+            emitEffect(LanDropEffect.ShowToast("只允许连接本机或局域网地址（IP 或 .local 主机名）"))
             return
         }
         stopDiscovery()

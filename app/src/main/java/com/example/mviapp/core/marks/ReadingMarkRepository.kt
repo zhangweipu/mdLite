@@ -1,8 +1,11 @@
 package com.example.mviapp.core.marks
 
 import android.content.Context
+import com.example.mviapp.core.storage.StoreCorruptedException
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -50,7 +53,12 @@ interface ReadingMarkRepository {
     suspend fun removeBookmark(source: String, blockIndex: Int): List<Bookmark>
 }
 
-/** 基于 SharedPreferences + JSON 的实现 */
+/**
+ * 基于 SharedPreferences + JSON 的实现。
+ *
+ * 保留「每个文档来源一个 key」的既有存储结构（不做数据迁移），
+ * 但把读-改-写放进同一把锁，并在 JSON 损坏时拒绝写入。
+ */
 @Singleton
 class SharedPreferencesReadingMarkRepository @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -58,32 +66,37 @@ class SharedPreferencesReadingMarkRepository @Inject constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val mutex = Mutex()
+    private val corruptedKeys = mutableSetOf<String>()
 
-    override suspend fun getHighlights(source: String): List<ParagraphHighlight> = withContext(Dispatchers.IO) {
-        marks(source).highlights.sortedBy { it.blockIndex }
-    }
+    override suspend fun getHighlights(source: String): List<ParagraphHighlight> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock { readSafe(source).highlights.sortedBy { it.blockIndex } }
+        }
 
     override suspend fun toggleHighlight(
         source: String,
         blockIndex: Int,
         preview: String,
     ): List<ParagraphHighlight> = withContext(Dispatchers.IO) {
-        val data = marks(source)
-        val highlights = if (data.highlights.any { it.blockIndex == blockIndex }) {
-            data.highlights.filterNot { it.blockIndex == blockIndex }
-        } else {
-            data.highlights + ParagraphHighlight(
-                blockIndex = blockIndex,
-                preview = preview,
-                createdAt = System.currentTimeMillis(),
-            )
+        mutex.withLock {
+            val data = readForWrite(source)
+            val highlights = if (data.highlights.any { it.blockIndex == blockIndex }) {
+                data.highlights.filterNot { it.blockIndex == blockIndex }
+            } else {
+                data.highlights + ParagraphHighlight(
+                    blockIndex = blockIndex,
+                    preview = preview,
+                    createdAt = System.currentTimeMillis(),
+                )
+            }
+            write(source, data.copy(highlights = highlights))
+            highlights.sortedBy { it.blockIndex }
         }
-        save(source, data.copy(highlights = highlights))
-        highlights.sortedBy { it.blockIndex }
     }
 
     override suspend fun getBookmarks(source: String): List<Bookmark> = withContext(Dispatchers.IO) {
-        marks(source).bookmarks.sortedByDescending { it.createdAt }
+        mutex.withLock { readSafe(source).bookmarks.sortedByDescending { it.createdAt } }
     }
 
     override suspend fun addBookmark(
@@ -91,33 +104,53 @@ class SharedPreferencesReadingMarkRepository @Inject constructor(
         blockIndex: Int,
         preview: String,
     ): List<Bookmark> = withContext(Dispatchers.IO) {
-        val data = marks(source)
-        val bookmarks = listOf(
-            Bookmark(
-                blockIndex = blockIndex,
-                preview = preview,
-                createdAt = System.currentTimeMillis(),
-            ),
-        ) + data.bookmarks.filterNot { it.blockIndex == blockIndex }
-        save(source, data.copy(bookmarks = bookmarks))
-        bookmarks
+        mutex.withLock {
+            val data = readForWrite(source)
+            val bookmarks = listOf(
+                Bookmark(
+                    blockIndex = blockIndex,
+                    preview = preview,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            ) + data.bookmarks.filterNot { it.blockIndex == blockIndex }
+            write(source, data.copy(bookmarks = bookmarks))
+            bookmarks
+        }
     }
 
     override suspend fun removeBookmark(source: String, blockIndex: Int): List<Bookmark> =
         withContext(Dispatchers.IO) {
-            val data = marks(source)
-            val bookmarks = data.bookmarks.filterNot { it.blockIndex == blockIndex }
-            save(source, data.copy(bookmarks = bookmarks))
-            bookmarks
+            mutex.withLock {
+                val data = readForWrite(source)
+                val bookmarks = data.bookmarks.filterNot { it.blockIndex == blockIndex }
+                write(source, data.copy(bookmarks = bookmarks))
+                bookmarks
+            }
         }
 
-    private fun marks(source: String): MarksData {
+    /** 只读路径：损坏时返回空数据并标记，允许文档继续打开 */
+    private fun readSafe(source: String): MarksData {
         val raw = prefs.getString(source, null) ?: return MarksData()
-        return runCatching { json.decodeFromString<MarksData>(raw) }
-            .getOrDefault(MarksData())
+        return runCatching { json.decodeFromString(MarksData.serializer(), raw) }
+            .getOrElse {
+                corruptedKeys += source
+                MarksData()
+            }
     }
 
-    private fun save(source: String, data: MarksData) {
+    /** 写路径：损坏时直接抛错，绝不覆盖原始串 */
+    private fun readForWrite(source: String): MarksData {
+        if (source in corruptedKeys) throw StoreCorruptedException()
+        val raw = prefs.getString(source, null) ?: return MarksData()
+        return try {
+            json.decodeFromString(MarksData.serializer(), raw)
+        } catch (e: Exception) {
+            corruptedKeys += source
+            throw StoreCorruptedException()
+        }
+    }
+
+    private fun write(source: String, data: MarksData) {
         prefs.edit()
             .putString(source, json.encodeToString(MarksData.serializer(), data))
             .apply()
