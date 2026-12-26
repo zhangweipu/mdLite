@@ -15,6 +15,12 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +28,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -35,19 +42,26 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadForOffline
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +87,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.mviapp.core.download.WebPageFileScanner
+import com.example.mviapp.core.folder.ArticleFolder
 import com.example.mviapp.core.ui.AppTopBar
 import com.example.mviapp.core.ui.ObservableWebView
 import com.example.mviapp.core.ui.disableFileUrlCrossOriginAccess
@@ -154,6 +170,24 @@ fun BrowserScreen(
         }
     }
 
+    // 一键下载：只让用户选一次保存目录，后续文件由 DocumentsContract 在该目录下创建
+    val batchDirLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            viewModel.dispatch(BrowserIntent.ConfirmBatchDownload(uri))
+        } else {
+            viewModel.dispatch(BrowserIntent.DismissBatchDialog)
+        }
+    }
+
     // 相册选图（二维码识别）
     val pickImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -174,6 +208,7 @@ fun BrowserScreen(
                     viewModel.rememberPendingDownload(effect.url, effect.fileName)
                     saveLauncher.launch(effect.fileName)
                 }
+                is BrowserEffect.RequestBatchFolder -> batchDirLauncher.launch(null)
                 is BrowserEffect.QrResult -> requestLoad(effect.content)
                 is BrowserEffect.BookmarkChanged -> Unit
             }
@@ -215,6 +250,18 @@ fun BrowserScreen(
                     }
                     IconButton(onClick = { viewModel.dispatch(BrowserIntent.OpenBookmarks) }) {
                         Icon(Icons.Filled.Bookmark, contentDescription = "收藏夹")
+                    }
+                    IconButton(onClick = {
+                        val view = webViewHolder.view
+                        if (view == null) {
+                            viewModel.dispatch(BrowserIntent.PageFilesScanned(""))
+                        } else {
+                            view.evaluateJavascript(WebPageFileScanner.EXTRACT_JS) { raw ->
+                                viewModel.dispatch(BrowserIntent.PageFilesScanned(raw))
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Filled.DownloadForOffline, contentDescription = "一键下载网页文件")
                     }
                     IconButton(onClick = onNavigateToDownloadList) {
                         Icon(Icons.Filled.Download, contentDescription = "下载管理")
@@ -279,6 +326,36 @@ fun BrowserScreen(
                         .align(Alignment.TopStart),
                 )
             }
+
+            // 批量下载进度浮层：不占 WebView 高度，避免网页重排
+            if (state.batchProgress.running) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shadowElevation = 2.dp,
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "正在下载 ${state.batchProgress.finished}/${state.batchProgress.total}：${state.batchProgress.currentName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = {
+                                state.batchProgress.finished.toFloat() /
+                                    state.batchProgress.total.coerceAtLeast(1)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -308,6 +385,24 @@ fun BrowserScreen(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
+        )
+    }
+
+    // 一键下载网页文件：后缀筛选 + 分类文件夹选择
+    state.batchState?.let { batch ->
+        BatchDownloadDialog(
+            batch = batch,
+            onToggleExtension = { ext ->
+                val next = if (ext in batch.selectedExtensions) {
+                    batch.selectedExtensions - ext
+                } else {
+                    batch.selectedExtensions + ext
+                }
+                viewModel.dispatch(BrowserIntent.SetBatchExtensions(next))
+            },
+            onSelectFolder = { viewModel.dispatch(BrowserIntent.SelectBatchFolder(it)) },
+            onConfirm = { viewModel.dispatch(BrowserIntent.StartBatchDownload) },
+            onDismiss = { viewModel.dispatch(BrowserIntent.DismissBatchDialog) },
         )
     }
 }
@@ -391,6 +486,109 @@ private fun AddressInputDialog(
             }
         },
     )
+}
+
+/**
+ * 一键下载网页文件配置弹窗：
+ * 勾选允许下载的后缀名、指定归档到的分类文件夹，并显示已跳过的同名文件数量。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BatchDownloadDialog(
+    batch: BatchDownloadState,
+    onToggleExtension: (String) -> Unit,
+    onSelectFolder: (Long?) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("一键下载网页文件") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text("选择可下载的后缀名", style = MaterialTheme.typography.titleSmall)
+                Spacer(modifier = Modifier.height(4.dp))
+                batch.extensionCounts.forEach { (ext, count) ->
+                    val checked = ext in batch.selectedExtensions
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .toggleable(value = checked, onValueChange = { onToggleExtension(ext) })
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "$ext（$count 个）",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("下载到分类文件夹", style = MaterialTheme.typography.titleSmall)
+                Spacer(modifier = Modifier.height(4.dp))
+                FolderOption(
+                    label = "不分类",
+                    selected = batch.selectedFolderId == null,
+                    onClick = { onSelectFolder(null) },
+                )
+                batch.folders.forEach { folder ->
+                    FolderOption(
+                        label = "${folder.name}（${folder.items.size} 篇）",
+                        selected = batch.selectedFolderId == folder.id,
+                        onClick = { onSelectFolder(folder.id) },
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "可下载 ${batch.available.size} 个 · 已跳过同名 ${batch.skippedByDuplicate} 个 · 未选后缀 ${batch.skippedByExtension} 个",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = batch.available.isNotEmpty(), onClick = onConfirm) {
+                Text("开始下载（${batch.available.size}）")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun FolderOption(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectable(selected = selected, onClick = onClick)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
 }
 
 /** 一次 URL 加载请求；id 单调递增，保证同一网址也能被重新加载 */

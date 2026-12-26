@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -51,11 +53,20 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mviapp.core.download.DownloadItem
 import com.example.mviapp.core.download.DownloadStatus
+import com.example.mviapp.core.folder.ArticleFolder
+import com.example.mviapp.core.folder.DeleteFolderConfirmDialog
+import com.example.mviapp.core.folder.FolderNameDialog
+import com.example.mviapp.core.folder.FolderNamePrompt
+import com.example.mviapp.core.folder.FolderPickerDialog
+import com.example.mviapp.core.folder.FoldersView
 import com.example.mviapp.core.ui.AppTopBar
 import com.example.mviapp.core.ui.rememberAppBarScrollController
+import com.example.mviapp.core.ui.config.LocalAppDimens
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,8 +74,8 @@ import java.util.Locale
 /**
  * 下载管理列表页
  *
- * 展示所有下载任务（进行中、已完成、失败），
- * 支持删除单条记录和清空全部。
+ * 展示所有下载任务（进行中、已完成、失败），支持删除、清空，以及
+ * 与首页共用的「我的分类」：已完成且有本地路径的记录可手动归档到文件夹。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,7 +87,17 @@ fun DownloadListScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val topBarController = rememberAppBarScrollController()
+    val dimens = LocalAppDimens.current
     var showClearConfirm by remember { mutableStateOf(false) }
+    var folderPickerTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var folderNamePrompt by remember { mutableStateOf<FolderNamePrompt?>(null) }
+    var deleteFolderTarget by remember { mutableStateOf<ArticleFolder?>(null) }
+    val inFolders = state.viewMode == DownloadListViewMode.Folders
+
+    // 从首页等其他页面切回时同步最新文件夹（两页共用同一套分类）
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.dispatch(DownloadListIntent.RefreshFolders)
+    }
 
     LaunchedEffect(Unit) {
         viewModel.uiEffect.collect { effect ->
@@ -90,11 +111,17 @@ fun DownloadListScreen(
         modifier = Modifier.nestedScroll(topBarController.nestedScrollConnection),
         topBar = {
             AppTopBar(
-                title = "下载管理",
+                title = if (inFolders) "我的分类" else "下载管理",
                 onOpenDrawer = onOpenDrawer,
                 controller = topBarController,
                 actions = {
-                    if (state.items.isNotEmpty()) {
+                    IconButton(onClick = { viewModel.dispatch(DownloadListIntent.ToggleFoldersView) }) {
+                        Icon(
+                            imageVector = if (inFolders) Icons.AutoMirrored.Filled.ArrowBack else Icons.Filled.Folder,
+                            contentDescription = if (inFolders) "返回下载列表" else "我的分类",
+                        )
+                    }
+                    if (!inFolders && state.items.isNotEmpty()) {
                         IconButton(onClick = { showClearConfirm = true }) {
                             Icon(Icons.Filled.DeleteSweep, contentDescription = "清空全部")
                         }
@@ -110,12 +137,28 @@ fun DownloadListScreen(
                 .padding(padding),
         ) {
             when {
-                state.isLoading && state.items.isEmpty() -> Box(
+                state.isLoading && state.items.isEmpty() && !inFolders -> Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
                 ) {
                     AppLoadingIndicator()
                 }
+
+                inFolders -> FoldersView(
+                    folders = state.folders,
+                    selectedFolderId = state.selectedFolderId,
+                    dimens = dimens,
+                    onOpenFolder = { viewModel.dispatch(DownloadListIntent.OpenFolder(it)) },
+                    onCreateFolder = { folderNamePrompt = FolderNamePrompt() },
+                    onRenameFolder = { folderNamePrompt = FolderNamePrompt(it.id, it.name) },
+                    onDeleteFolder = { deleteFolderTarget = it },
+                    onOpenArticle = { onOpenFile(it.source, it.title) },
+                    onRemoveArticle = { folderId, source ->
+                        viewModel.dispatch(DownloadListIntent.RemoveArticleFromFolder(folderId, source))
+                    },
+                    emptyFoldersHint = "还没有分类文件夹。点「新建」创建，再在下载记录右侧点分类图标归档。",
+                    emptyItemsHint = "这个文件夹还没有文章。回到下载列表，点已完成记录右侧的分类图标加入。",
+                )
 
                 state.isEmpty -> EmptyView()
 
@@ -123,6 +166,51 @@ fun DownloadListScreen(
                     items = state.items,
                     onRemove = { id -> viewModel.dispatch(DownloadListIntent.Remove(id)) },
                     onOpen = { item -> onOpenFile(item.localPath, item.fileName) },
+                    onPickFolders = { source, title -> folderPickerTarget = source to title },
+                )
+            }
+
+            folderPickerTarget?.let { (source, title) ->
+                FolderPickerDialog(
+                    articleTitle = title,
+                    folders = state.folders,
+                    source = source,
+                    onConfirm = { folderIds ->
+                        viewModel.dispatch(DownloadListIntent.SetArticleFolders(source, title, folderIds))
+                        folderPickerTarget = null
+                    },
+                    onCreateAndAdd = { name ->
+                        viewModel.dispatch(DownloadListIntent.CreateFolder(name, source, title))
+                        folderPickerTarget = null
+                    },
+                    onDismiss = { folderPickerTarget = null },
+                )
+            }
+
+            folderNamePrompt?.let { prompt ->
+                FolderNameDialog(
+                    title = if (prompt.folderId == null) "新建文件夹" else "重命名文件夹",
+                    initialName = prompt.currentName,
+                    onConfirm = { name ->
+                        if (prompt.folderId == null) {
+                            viewModel.dispatch(DownloadListIntent.CreateFolder(name))
+                        } else {
+                            viewModel.dispatch(DownloadListIntent.RenameFolder(prompt.folderId, name))
+                        }
+                        folderNamePrompt = null
+                    },
+                    onDismiss = { folderNamePrompt = null },
+                )
+            }
+
+            deleteFolderTarget?.let { folder ->
+                DeleteFolderConfirmDialog(
+                    folderName = folder.name,
+                    onConfirm = {
+                        viewModel.dispatch(DownloadListIntent.DeleteFolder(folder.id))
+                        deleteFolderTarget = null
+                    },
+                    onDismiss = { deleteFolderTarget = null },
                 )
             }
         }
@@ -183,10 +271,11 @@ private fun DownloadListContent(
     items: List<DownloadItem>,
     onRemove: (String) -> Unit,
     onOpen: (DownloadItem) -> Unit,
+    onPickFolders: (String, String) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items(
@@ -197,6 +286,7 @@ private fun DownloadListContent(
                 item = item,
                 onRemove = { onRemove(item.id) },
                 onOpen = { onOpen(item) },
+                onPickFolders = { onPickFolders(item.localPath, item.fileName) },
             )
         }
     }
@@ -207,6 +297,7 @@ private fun DownloadItemRow(
     item: DownloadItem,
     onRemove: () -> Unit,
     onOpen: () -> Unit,
+    onPickFolders: () -> Unit,
 ) {
     val canOpen = item.status == DownloadStatus.Completed && item.localPath.isNotBlank()
     Card(
@@ -278,6 +369,16 @@ private fun DownloadItemRow(
                         Text(
                             text = "打开",
                             style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+                // 分类入口：仅已完成且有本地路径的记录可归档，保证文件夹内点开能直接阅读
+                if (canOpen) {
+                    IconButton(onClick = onPickFolders) {
+                        Icon(
+                            imageVector = Icons.Filled.Folder,
+                            contentDescription = "加入分类",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }

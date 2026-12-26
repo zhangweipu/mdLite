@@ -2,14 +2,22 @@ package com.example.mviapp.di
 
 import com.example.mviapp.core.bookmark.BookmarkRepository
 import com.example.mviapp.core.bookmark.SharedPreferencesBookmarkRepository
+import com.example.mviapp.core.clipboard.AndroidClipboardReader
+import com.example.mviapp.core.clipboard.ClipboardReader
+import com.example.mviapp.core.download.BatchDownloadLauncher
+import com.example.mviapp.core.download.DownloadBatchUseCase
 import com.example.mviapp.core.download.DownloadRepository
 import com.example.mviapp.core.download.OkHttpDownloadRepository
+import com.example.mviapp.core.folder.ArticleFolderRepository
+import com.example.mviapp.core.folder.SharedPreferencesArticleFolderRepository
 import com.example.mviapp.core.github.GithubRepository
 import com.example.mviapp.core.github.RetrofitGithubRepository
 import com.example.mviapp.core.history.ReadingHistoryRepository
 import com.example.mviapp.core.history.SharedPreferencesHistoryRepository
 import com.example.mviapp.core.marks.ReadingMarkRepository
 import com.example.mviapp.core.marks.SharedPreferencesReadingMarkRepository
+import com.example.mviapp.core.qrcode.MlKitQrCodeScanner
+import com.example.mviapp.core.qrcode.QrCodeScanner
 import com.example.mviapp.core.md.AssetsMdRepository
 import com.example.mviapp.core.md.MdRepository
 import com.example.mviapp.core.reader.ReadingPositionRepository
@@ -84,4 +92,28 @@ abstract class AppModule {
     abstract fun bindBookmarkRepository(
         impl: SharedPreferencesBookmarkRepository
     ): BookmarkRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindArticleFolderRepository(
+        impl: SharedPreferencesArticleFolderRepository
+    ): ArticleFolderRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindQrCodeScanner(
+        impl: MlKitQrCodeScanner
+    ): QrCodeScanner
+
+    @Binds
+    @Singleton
+    abstract fun bindBatchDownloadLauncher(
+        impl: DownloadBatchUseCase
+    ): BatchDownloadLauncher
+
+    @Binds
+    @Singleton
+    abstract fun bindClipboardReader(
+        impl: AndroidClipboardReader
+    ): ClipboardReader
 }

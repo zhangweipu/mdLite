@@ -55,4 +55,22 @@ sealed interface BrowserIntent : MviIntent {
 
     /** 从收藏夹打开网址 */
     data class OpenBookmark(val url: String) : BrowserIntent
+
+    /** WebView 扫描完成，传入 EXTRACT_JS 的回调结果 */
+    data class PageFilesScanned(val json: String) : BrowserIntent
+
+    /** 勾选/取消某个下载后缀 */
+    data class SetBatchExtensions(val extensions: Set<String>) : BrowserIntent
+
+    /** 选择批量下载归档到的分类文件夹（null 表示不分类） */
+    data class SelectBatchFolder(val folderId: Long?) : BrowserIntent
+
+    /** 用户在配置对话框点「开始下载」，请求选择保存目录 */
+    data object StartBatchDownload : BrowserIntent
+
+    /** 用户已选好保存目录，开始批量下载（null 表示取消选择） */
+    data class ConfirmBatchDownload(val destinationUri: android.net.Uri?) : BrowserIntent
+
+    /** 取消目录选择 / 关闭一键下载配置 */
+    data object DismissBatchDialog : BrowserIntent
 }

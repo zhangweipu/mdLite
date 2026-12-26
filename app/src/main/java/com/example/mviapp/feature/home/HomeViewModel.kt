@@ -1,6 +1,9 @@
 package com.example.mviapp.feature.home
 
 import androidx.lifecycle.viewModelScope
+import com.example.mviapp.core.folder.ArticleFolder
+import com.example.mviapp.core.folder.ArticleFolderRepository
+import com.example.mviapp.core.folder.FolderActions
 import com.example.mviapp.core.history.ReadingRecord
 import com.example.mviapp.core.history.ReadingHistoryRepository
 import com.example.mviapp.core.md.MdFile
@@ -24,9 +27,18 @@ import javax.inject.Inject
 class HomeViewModel @Inject constructor(
     private val repository: MdRepository,
     private val historyRepository: ReadingHistoryRepository,
+    private val folderRepository: ArticleFolderRepository,
 ) : MviViewModel<HomeIntent, HomeState, HomeEffect>(
     initialState = HomeState.Loading
 ) {
+
+    /** 首页与下载管理共用的分类操作 */
+    private val folderActions = FolderActions(
+        repository = folderRepository,
+        currentFolders = { (currentState as? HomeState.Success)?.folders.orEmpty() },
+        onFolders = ::updateFolders,
+        onMessage = { emitEffect(HomeEffect.ShowToast(it)) },
+    )
 
     init {
         // 进入页面自动加载数据
@@ -43,6 +55,28 @@ class HomeViewModel @Inject constructor(
             is HomeIntent.TogglePin -> togglePin(intent.source)
             is HomeIntent.RenameTitle -> renameTitle(intent.source, intent.currentTitle, intent.newName)
             is HomeIntent.ClearRecent -> clearRecent()
+            is HomeIntent.ToggleFoldersView -> toggleFoldersView()
+            is HomeIntent.OpenFolder -> openFolder(intent.folderId)
+            is HomeIntent.CreateFolder -> folderActions.create(intent.name, intent.source, intent.title)
+            is HomeIntent.RenameFolder -> folderActions.rename(intent.folderId, intent.newName)
+            is HomeIntent.DeleteFolder -> {
+                val deleted = folderActions.delete(intent.folderId)
+                if (deleted) {
+                    updateState { state ->
+                        if (state is HomeState.Success) {
+                            state.copy(
+                                selectedFolderId = state.selectedFolderId?.takeIf { it != intent.folderId },
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
+            is HomeIntent.SetArticleFolders ->
+                folderActions.setArticleFolders(intent.source, intent.title, intent.folderIds)
+            is HomeIntent.RemoveArticleFromFolder ->
+                folderActions.removeArticle(intent.folderId, intent.source)
             is HomeIntent.Retry -> loadItems()
         }
     }
@@ -53,8 +87,14 @@ class HomeViewModel @Inject constructor(
         updateState { HomeState.Loading }
         viewModelScope.launch {
             runCatching { loadData() }
-                .onSuccess { (files, recentReads) ->
-                    updateState { HomeState.Success(files = files, recentReads = recentReads) }
+                .onSuccess { data ->
+                    updateState {
+                        HomeState.Success(
+                            files = data.files,
+                            recentReads = data.recentReads,
+                            folders = data.folders,
+                        )
+                    }
                 }
                 .onFailure { error ->
                     updateState { HomeState.Error(message = error.message ?: "加载失败") }
@@ -69,11 +109,14 @@ class HomeViewModel @Inject constructor(
         }
         viewModelScope.launch {
             runCatching { loadData() }
-                .onSuccess { (files, recentReads) ->
+                .onSuccess { data ->
                     updateState {
                         HomeState.Success(
-                            files = files,
-                            recentReads = recentReads,
+                            files = data.files,
+                            recentReads = data.recentReads,
+                            folders = data.folders,
+                            viewMode = if (it is HomeState.Success) it.viewMode else HomeViewMode.All,
+                            selectedFolderId = (it as? HomeState.Success)?.selectedFolderId,
                             isRefreshing = false,
                         )
                     }
@@ -92,12 +135,20 @@ class HomeViewModel @Inject constructor(
     private fun refreshSilently() {
         viewModelScope.launch {
             runCatching { loadData() }
-                .onSuccess { (files, recentReads) ->
+                .onSuccess { data ->
                     updateState {
                         if (it is HomeState.Success) {
-                            it.copy(files = files, recentReads = recentReads)
+                            it.copy(
+                                files = data.files,
+                                recentReads = data.recentReads,
+                                folders = data.folders,
+                            )
                         } else {
-                            HomeState.Success(files = files, recentReads = recentReads)
+                            HomeState.Success(
+                                files = data.files,
+                                recentReads = data.recentReads,
+                                folders = data.folders,
+                            )
                         }
                     }
                 }
@@ -110,10 +161,12 @@ class HomeViewModel @Inject constructor(
         emitEffect(HomeEffect.NavigateToReader(filePath, title))
     }
 
-    private suspend fun loadData(): Pair<List<MdFile>, List<ReadingRecord>> {
+    private suspend fun loadData(): HomeData {
         val files = repository.getFiles()
         val recentReads = historyRepository.getRecent(MAX_RECENT)
-        return files to recentReads
+        // 分类读取失败不应拖垮首页的文档列表
+        val folders = runCatching { folderRepository.getFolders() }.getOrDefault(emptyList())
+        return HomeData(files, recentReads, folders)
     }
 
     private suspend fun deleteRecent(source: String) {
@@ -165,11 +218,19 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { historyRepository.rename(source, source, trimmed) }
                 .onSuccess {
+                    runCatching { folderRepository.renameArticle(source, trimmed) }
                     updateState { state ->
                         if (state is HomeState.Success) {
                             state.copy(
                                 recentReads = state.recentReads.map { record ->
                                     if (record.source == source) record.copy(title = trimmed) else record
+                                },
+                                folders = state.folders.map { folder ->
+                                    folder.copy(
+                                        items = folder.items.map { item ->
+                                            if (item.source == source) item.copy(title = trimmed) else item
+                                        },
+                                    )
                                 },
                             )
                         } else {
@@ -194,6 +255,45 @@ class HomeViewModel @Inject constructor(
             }
         }
     }
+
+    // ==================== 分类文件夹 ====================
+
+    private fun toggleFoldersView() {
+        updateState { state ->
+            if (state is HomeState.Success) {
+                val next = if (state.viewMode == HomeViewMode.All) {
+                    HomeViewMode.Folders
+                } else {
+                    HomeViewMode.All
+                }
+                state.copy(viewMode = next, selectedFolderId = null)
+            } else {
+                state
+            }
+        }
+    }
+
+    private fun openFolder(folderId: Long?) {
+        updateState { state ->
+            if (state is HomeState.Success) {
+                state.copy(viewMode = HomeViewMode.Folders, selectedFolderId = folderId)
+            } else {
+                state
+            }
+        }
+    }
+
+    private fun updateFolders(folders: List<ArticleFolder>) {
+        updateState { state ->
+            if (state is HomeState.Success) state.copy(folders = folders) else state
+        }
+    }
+
+    private data class HomeData(
+        val files: List<MdFile>,
+        val recentReads: List<ReadingRecord>,
+        val folders: List<ArticleFolder>,
+    )
 
     private companion object {
         const val MAX_RECENT = 10

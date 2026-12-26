@@ -15,6 +15,9 @@ sealed interface BrowserEffect : MviEffect {
     /** 触发系统保存文件选择器（准备下载） */
     data class RequestSaveLocation(val url: String, val fileName: String) : BrowserEffect
 
+    /** 请求用户选择批量下载的保存目录 */
+    data class RequestBatchFolder(val count: Int) : BrowserEffect
+
     /** 识别到二维码内容（网址） */
     data class QrResult(val content: String) : BrowserEffect
 

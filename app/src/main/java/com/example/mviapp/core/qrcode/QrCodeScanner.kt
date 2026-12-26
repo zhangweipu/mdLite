@@ -14,16 +14,22 @@ import javax.inject.Singleton
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** 二维码识别契约，便于 ViewModel 在 JVM 单测中替换 */
+interface QrCodeScanner {
+    suspend fun scanFromUri(imageUri: Uri): String?
+    suspend fun scanFromBitmap(bitmap: Bitmap): String?
+}
+
 /**
- * 二维码扫描工具
+ * 二维码扫描工具（ML Kit 实现）。
  *
  * 使用 Google ML Kit 识别本地图片中的二维码。
  * 支持从相册选择的图片 Uri 中识别二维码内容。
  */
 @Singleton
-class QrCodeScanner @Inject constructor(
+class MlKitQrCodeScanner @Inject constructor(
     @ApplicationContext private val context: Context,
-) {
+) : QrCodeScanner {
 
     private val scanner = BarcodeScanning.getClient(
         com.google.mlkit.vision.barcode.BarcodeScannerOptions.Builder()
@@ -37,7 +43,7 @@ class QrCodeScanner @Inject constructor(
      * @param imageUri 图片的 content:// Uri
      * @return 识别到的二维码文本内容，识别失败或无二维码时返回 null
      */
-    suspend fun scanFromUri(imageUri: Uri): String? {
+    override suspend fun scanFromUri(imageUri: Uri): String? {
         val bitmap = loadBitmap(imageUri) ?: return null
         return scanFromBitmap(bitmap)
     }
@@ -45,7 +51,7 @@ class QrCodeScanner @Inject constructor(
     /**
      * 从 Bitmap 中识别二维码
      */
-    suspend fun scanFromBitmap(bitmap: Bitmap): String? = suspendCancellableCoroutine { cont ->
+    override suspend fun scanFromBitmap(bitmap: Bitmap): String? = suspendCancellableCoroutine { cont ->
         val image = InputImage.fromBitmap(bitmap, 0)
         scanner.process(image)
             .addOnSuccessListener { barcodes ->

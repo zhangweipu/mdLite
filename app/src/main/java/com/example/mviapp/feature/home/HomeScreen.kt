@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -62,6 +64,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mviapp.R
+import com.example.mviapp.core.folder.ArticleFolder
+import com.example.mviapp.core.folder.DeleteFolderConfirmDialog
+import com.example.mviapp.core.folder.FolderItem
+import com.example.mviapp.core.folder.FolderNameDialog
+import com.example.mviapp.core.folder.FolderNamePrompt
+import com.example.mviapp.core.folder.FolderPickerDialog
+import com.example.mviapp.core.folder.FoldersView
 import com.example.mviapp.core.history.ReadingRecord
 import com.example.mviapp.core.md.MdFile
 import com.example.mviapp.core.ui.config.AppDimens
@@ -97,6 +106,10 @@ fun HomeScreen(
     }
     // 长按重命名目标（source 到 当前文件名），仅本地文件
     var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // 分类相关弹窗目标
+    var folderPickerTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var folderNamePrompt by remember { mutableStateOf<FolderNamePrompt?>(null) }
+    var deleteFolderTarget by remember { mutableStateOf<ArticleFolder?>(null) }
 
     // 消费一次性 Effect
     LaunchedEffect(Unit) {
@@ -111,11 +124,18 @@ fun HomeScreen(
     Scaffold(
         modifier = Modifier.nestedScroll(topBarController.nestedScrollConnection),
         topBar = {
+            val inFolders = (state as? HomeState.Success)?.viewMode == HomeViewMode.Folders
             AppTopBar(
-                title = stringResource(R.string.home_title),
+                title = if (inFolders) "我的分类" else stringResource(R.string.home_title),
                 onOpenDrawer = onOpenDrawer,
                 controller = topBarController,
                 actions = {
+                    IconButton(onClick = { viewModel.dispatch(HomeIntent.ToggleFoldersView) }) {
+                        Icon(
+                            imageVector = if (inFolders) Icons.AutoMirrored.Filled.ArrowBack else Icons.Filled.Folder,
+                            contentDescription = if (inFolders) "返回全部文档" else "我的分类",
+                        )
+                    }
                     IconButton(onClick = { viewModel.dispatch(HomeIntent.Refresh) }) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
@@ -158,6 +178,27 @@ fun HomeScreen(
                     onClearRecent = {
                         viewModel.dispatch(HomeIntent.ClearRecent)
                     },
+                    onPickFolders = { source, title ->
+                        folderPickerTarget = source to title
+                    },
+                    onOpenFolder = { folderId ->
+                        viewModel.dispatch(HomeIntent.OpenFolder(folderId))
+                    },
+                    onCreateFolder = {
+                        folderNamePrompt = FolderNamePrompt()
+                    },
+                    onRenameFolder = { folder ->
+                        folderNamePrompt = FolderNamePrompt(folder.id, folder.name)
+                    },
+                    onDeleteFolder = { folder ->
+                        deleteFolderTarget = folder
+                    },
+                    onOpenArticle = { item ->
+                        viewModel.dispatch(HomeIntent.ClickFile(item.source, item.title))
+                    },
+                    onRemoveArticle = { folderId, source ->
+                        viewModel.dispatch(HomeIntent.RemoveArticleFromFolder(folderId, source))
+                    },
                 )
                 is HomeState.Error -> ErrorView(
                     message = s.message,
@@ -174,6 +215,50 @@ fun HomeScreen(
                         renameTarget = null
                     },
                     onDismiss = { renameTarget = null },
+                )
+            }
+
+            folderPickerTarget?.let { (source, title) ->
+                FolderPickerDialog(
+                    articleTitle = title,
+                    folders = (state as? HomeState.Success)?.folders.orEmpty(),
+                    source = source,
+                    onConfirm = { folderIds ->
+                        viewModel.dispatch(HomeIntent.SetArticleFolders(source, title, folderIds))
+                        folderPickerTarget = null
+                    },
+                    onCreateAndAdd = { name ->
+                        viewModel.dispatch(HomeIntent.CreateFolder(name, source, title))
+                        folderPickerTarget = null
+                    },
+                    onDismiss = { folderPickerTarget = null },
+                )
+            }
+
+            folderNamePrompt?.let { prompt ->
+                FolderNameDialog(
+                    title = if (prompt.folderId == null) "新建文件夹" else "重命名文件夹",
+                    initialName = prompt.currentName,
+                    onConfirm = { name ->
+                        if (prompt.folderId == null) {
+                            viewModel.dispatch(HomeIntent.CreateFolder(name))
+                        } else {
+                            viewModel.dispatch(HomeIntent.RenameFolder(prompt.folderId, name))
+                        }
+                        folderNamePrompt = null
+                    },
+                    onDismiss = { folderNamePrompt = null },
+                )
+            }
+
+            deleteFolderTarget?.let { folder ->
+                DeleteFolderConfirmDialog(
+                    folderName = folder.name,
+                    onConfirm = {
+                        viewModel.dispatch(HomeIntent.DeleteFolder(folder.id))
+                        deleteFolderTarget = null
+                    },
+                    onDismiss = { deleteFolderTarget = null },
                 )
             }
         }
@@ -200,7 +285,29 @@ private fun SuccessView(
     onTogglePin: (String) -> Unit,
     onClearRecent: () -> Unit,
     onRenameFile: (String, String) -> Unit,
+    onPickFolders: (String, String) -> Unit,
+    onOpenFolder: (Long?) -> Unit,
+    onCreateFolder: () -> Unit,
+    onRenameFolder: (ArticleFolder) -> Unit,
+    onDeleteFolder: (ArticleFolder) -> Unit,
+    onOpenArticle: (FolderItem) -> Unit,
+    onRemoveArticle: (Long, String) -> Unit,
 ) {
+    if (state.viewMode == HomeViewMode.Folders) {
+        FoldersView(
+            folders = state.folders,
+            selectedFolderId = state.selectedFolderId,
+            dimens = dimens,
+            onOpenFolder = onOpenFolder,
+            onCreateFolder = onCreateFolder,
+            onRenameFolder = onRenameFolder,
+            onDeleteFolder = onDeleteFolder,
+            onOpenArticle = onOpenArticle,
+            onRemoveArticle = onRemoveArticle,
+        )
+        return
+    }
+
     LazyColumn(
         // 大屏时限制内容宽度并居中，避免一行排得过长影响阅读
         modifier = Modifier
@@ -228,6 +335,7 @@ private fun SuccessView(
                     onLongClick = { onRenameFile(record.source, record.title) },
                     onTogglePin = { onTogglePin(record.source) },
                     onDelete = { onDeleteRecent(record.source) },
+                    onPickFolders = { onPickFolders(record.source, record.title) },
                 )
             }
         }
@@ -247,6 +355,7 @@ private fun SuccessView(
                 dimens = dimens,
                 onClick = { onFileClick(file.filePath, file.title) },
                 onLongClick = { onRenameFile(file.filePath, file.title) },
+                onPickFolders = { onPickFolders(file.filePath, file.title) },
             )
         }
     }
@@ -286,6 +395,7 @@ private fun RecentReadRow(
     onLongClick: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
+    onPickFolders: () -> Unit,
 ) {
     Card(
         modifier = Modifier
@@ -334,6 +444,13 @@ private fun RecentReadRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            IconButton(onClick = onPickFolders) {
+                Icon(
+                    imageVector = Icons.Filled.Folder,
+                    contentDescription = "加入分类",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             IconButton(onClick = onTogglePin) {
                 Icon(
                     imageVector = if (record.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
@@ -378,6 +495,7 @@ private fun MdFileCard(
     dimens: AppDimens,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onPickFolders: () -> Unit,
 ) {
     Card(
         modifier = Modifier
@@ -403,7 +521,7 @@ private fun MdFileCard(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Default.MenuBook,
+                        imageVector = Icons.AutoMirrored.Filled.MenuBook,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(22.dp),
@@ -425,6 +543,13 @@ private fun MdFileCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onPickFolders) {
+                Icon(
+                    imageVector = Icons.Filled.Folder,
+                    contentDescription = "加入分类",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -490,3 +615,5 @@ private fun RenameFileDialog(
         },
     )
 }
+
+/** 新建（folderId = null）或重命名文件夹的对话框目标 */

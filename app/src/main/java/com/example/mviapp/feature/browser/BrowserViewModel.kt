@@ -1,19 +1,23 @@
 package com.example.mviapp.feature.browser
 
-import android.content.ClipboardManager
-import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import com.example.mviapp.core.bookmark.BookmarkRepository
+import com.example.mviapp.core.clipboard.ClipboardReader
+import com.example.mviapp.core.download.BatchDownloadLauncher
 import com.example.mviapp.core.download.DownloadRepository
+import com.example.mviapp.core.download.WebFileCandidate
+import com.example.mviapp.core.download.WebPageFileScanner
+import com.example.mviapp.core.folder.ArticleFolderRepository
 import androidx.lifecycle.viewModelScope
 import com.example.mviapp.core.mvi.MviViewModel
 import com.example.mviapp.core.qrcode.QrCodeScanner
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import javax.inject.Inject
 
 /**
@@ -24,10 +28,12 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
-    @ApplicationContext private val context: Context,
+    private val clipboardReader: ClipboardReader,
     private val downloadRepository: DownloadRepository,
     private val bookmarkRepository: BookmarkRepository,
     private val qrCodeScanner: QrCodeScanner,
+    private val folderRepository: ArticleFolderRepository,
+    private val batchUseCase: BatchDownloadLauncher,
     private val savedStateHandle: SavedStateHandle,
 ) : MviViewModel<BrowserIntent, BrowserState, BrowserEffect>(
     initialState = BrowserState()
@@ -39,6 +45,21 @@ class BrowserViewModel @Inject constructor(
             val lastVisited = bookmarkRepository.getLastVisited()
             if (!lastVisited.isNullOrBlank()) {
                 updateState { it.copy(lastVisitedUrl = lastVisited) }
+            }
+        }
+        // 批量下载进度（应用级协程执行，完成后提示一次结果）
+        viewModelScope.launch {
+            var wasRunning = false
+            batchUseCase.progress.collect { progress ->
+                if (wasRunning && !progress.running) {
+                    emitEffect(
+                        BrowserEffect.ShowToast(
+                            "批量下载完成：成功 ${progress.completed}，失败 ${progress.failed}"
+                        )
+                    )
+                }
+                wasRunning = progress.running
+                updateState { it.copy(batchProgress = progress) }
             }
         }
     }
@@ -66,6 +87,12 @@ class BrowserViewModel @Inject constructor(
             is BrowserIntent.OpenDownloadList -> emitEffect(BrowserEffect.NavigateToDownloadList)
             is BrowserIntent.OpenBookmarks -> emitEffect(BrowserEffect.NavigateToBookmarks)
             is BrowserIntent.OpenBookmark -> openBookmark(intent.url)
+            is BrowserIntent.PageFilesScanned -> openBatchDialog(intent.json)
+            is BrowserIntent.SetBatchExtensions -> updateBatchExtensions(intent.extensions)
+            is BrowserIntent.SelectBatchFolder -> selectBatchFolder(intent.folderId)
+            is BrowserIntent.StartBatchDownload -> startBatchDownload()
+            is BrowserIntent.ConfirmBatchDownload -> confirmBatchDownload(intent.destinationUri)
+            is BrowserIntent.DismissBatchDialog -> dismissBatchDialog()
         }
     }
 
@@ -90,15 +117,9 @@ class BrowserViewModel @Inject constructor(
     }
 
     private fun pasteAndGo() {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = clipboard.primaryClip
-        if (clip == null || clip.itemCount == 0) {
-            emitEffect(BrowserEffect.ShowToast("剪贴板为空"))
-            return
-        }
-        val text = clip.getItemAt(0).text?.toString()?.trim()
+        val text = clipboardReader.readText()
         if (text.isNullOrBlank()) {
-            emitEffect(BrowserEffect.ShowToast("剪贴板没有文本内容"))
+            emitEffect(BrowserEffect.ShowToast("剪贴板为空"))
             return
         }
         val normalized = normalizeUrl(text)
@@ -154,6 +175,119 @@ class BrowserViewModel @Inject constructor(
             downloadRepository.startDownload(url, fileName, destinationUri, referer)
             emitEffect(BrowserEffect.ShowToast("已加入下载队列：$fileName"))
         }
+    }
+
+    // ==================== 一键批量下载网页文件 ====================
+
+    private suspend fun openBatchDialog(json: String) {
+        val candidates = WebPageFileScanner.parse(json)
+        if (candidates.isEmpty()) {
+            emitEffect(BrowserEffect.ShowToast("当前页面没有可下载的文件链接"))
+            return
+        }
+        // 默认勾选页面上实际出现的所有后缀；用户可按需取消
+        val extensions = WebPageFileScanner.extensionCounts(candidates)
+            .map { it.extension }
+            .toSet()
+        val batch = buildBatchState(candidates, extensions, null)
+        updateState { it.copy(batchState = batch) }
+    }
+
+    private suspend fun updateBatchExtensions(extensions: Set<String>) {
+        val batch = currentState.batchState ?: return
+        val updated = buildBatchState(batch.candidates, extensions, batch.selectedFolderId)
+        updateState { it.copy(batchState = updated) }
+    }
+
+    private suspend fun selectBatchFolder(folderId: Long?) {
+        val batch = currentState.batchState ?: return
+        val updated = buildBatchState(batch.candidates, batch.selectedExtensions, folderId)
+        updateState { it.copy(batchState = updated) }
+    }
+
+    /** 已下载同名 = 下载记录中的文件名 ∪ 所选分类文件夹内已归档的标题 */
+    private suspend fun buildBatchState(
+        candidates: List<WebFileCandidate>,
+        selectedExtensions: Set<String>,
+        selectedFolderId: Long?,
+    ): BatchDownloadState {
+        val downloadedNames = runCatching { downloadRepository.getAll().map { it.fileName } }
+            .getOrDefault(emptyList())
+            .toSet()
+        val folders = runCatching { folderRepository.getFolders() }.getOrDefault(emptyList())
+        val folderTitles = folders.firstOrNull { it.id == selectedFolderId }
+            ?.items?.map { it.title }.orEmpty()
+        val result = WebPageFileScanner.filter(
+            candidates = candidates,
+            allowedExtensions = selectedExtensions,
+            alreadyDownloadedNames = downloadedNames + folderTitles,
+        )
+        return BatchDownloadState(
+            candidates = candidates,
+            selectedExtensions = selectedExtensions,
+            extensionCounts = result.extensionCounts,
+            folders = folders,
+            selectedFolderId = selectedFolderId,
+            available = result.available,
+            skippedByExtension = result.skippedByExtension,
+            skippedByDuplicate = result.skippedByDuplicate,
+        )
+    }
+
+    private suspend fun startBatchDownload() {
+        val batch = currentState.batchState ?: return
+        if (batch.available.isEmpty()) {
+            emitEffect(BrowserEffect.ShowToast("没有符合条件的文件可下载"))
+            return
+        }
+        // SAF 目录选择器是独立 Activity，期间页面可能重建，先持久化待下载清单
+        savePendingBatch(batch.available, batch.selectedFolderId)
+        emitEffect(BrowserEffect.RequestBatchFolder(batch.available.size))
+    }
+
+    private fun confirmBatchDownload(destinationUri: Uri?) {
+        val pending = consumePendingBatch()
+        val batch = currentState.batchState
+        val candidates = pending?.first ?: batch?.available.orEmpty()
+        val folderId = pending?.second ?: batch?.selectedFolderId
+        updateState { it.copy(batchState = null) }
+        if (candidates.isEmpty()) return
+        val referer = currentState.currentUrl.takeIf { it.isNotBlank() }
+        val started = batchUseCase.startBatch(candidates, destinationUri, folderId, referer)
+        emitEffect(
+            BrowserEffect.ShowToast(
+                if (started) "已开始下载 ${candidates.size} 个文件" else "已有批量下载任务在进行中"
+            )
+        )
+    }
+
+    private fun dismissBatchDialog() {
+        clearPendingBatch()
+        updateState { it.copy(batchState = null) }
+    }
+
+    private fun savePendingBatch(items: List<WebFileCandidate>, folderId: Long?) {
+        savedStateHandle[KEY_PENDING_BATCH] = Json.encodeToString(
+            ListSerializer(WebFileCandidate.serializer()),
+            items,
+        )
+        savedStateHandle[KEY_PENDING_BATCH_FOLDER] = folderId ?: -1L
+    }
+
+    /** @return 待下载清单与分类文件夹 id（null 表示不分类） */
+    private fun consumePendingBatch(): Pair<List<WebFileCandidate>, Long?>? {
+        val json = savedStateHandle.get<String>(KEY_PENDING_BATCH) ?: return null
+        val folder = savedStateHandle.get<Long>(KEY_PENDING_BATCH_FOLDER)
+        clearPendingBatch()
+        val items = runCatching {
+            Json.decodeFromString(ListSerializer(WebFileCandidate.serializer()), json)
+        }.getOrDefault(emptyList())
+        return if (items.isEmpty()) null else items to folder?.takeIf { it >= 0 }
+    }
+
+    private fun clearPendingBatch() {
+        savedStateHandle.remove<String>(KEY_PENDING_BATCH)
+        savedStateHandle.remove<Long>(KEY_PENDING_BATCH_FOLDER)
     }
 
     private fun toggleBookmark() {
@@ -291,5 +425,7 @@ class BrowserViewModel @Inject constructor(
     private companion object {
         const val KEY_PENDING_URL = "pending_download_url"
         const val KEY_PENDING_NAME = "pending_download_name"
+        const val KEY_PENDING_BATCH = "pending_batch_files"
+        const val KEY_PENDING_BATCH_FOLDER = "pending_batch_folder"
     }
 }
